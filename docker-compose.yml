@@ -20,10 +20,13 @@ services:
       dockerfile: detector/Dockerfile
     image: vago-detector:latest
     container_name: vago-detector
+    network_mode: host
+    ipc: host
     depends_on:
       - lexer
     environment:
       DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: ${XAUTHORITY:-}
       QT_X11_NO_MITSHM: "1"
       VAGO_HEADLESS: ${VAGO_HEADLESS:-0}
       VAGO_EXIT_ON_EOF: ${VAGO_EXIT_ON_EOF:-0}
@@ -36,6 +39,7 @@ services:
     volumes:
       - ./shared:/shared
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /run/user:/run/user:ro
     stdin_open: true
     tty: true
 
