@@ -26,14 +26,19 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+    const std::string normalized_input = vago::strip_utf8_bom(input);
+
     try {
-        const auto tokens = vago::tokenize(input);
+        const auto tokens = vago::tokenize(normalized_input);
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const auto& token = tokens[i];
             std::cout << token.name << " | "
                       << token.lexeme << " | "
                       << token.position << '\n';
         }
+    } catch (const vago::LexicalError& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     } catch (const std::exception& error) {
         std::cerr << "Lexical error: " << error.what() << '\n';
         return 1;

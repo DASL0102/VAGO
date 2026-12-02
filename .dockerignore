@@ -1,0 +1,10 @@
+.git
+.gitignore
+*.pdf
+**/__pycache__
+**/*.pyc
+venv
+.venv
+lexer/build
+lexer/install
+shared

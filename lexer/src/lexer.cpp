@@ -1,9 +1,130 @@
 #include <vago/lexer.hpp>
 
+#include <cctype>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vago {
+
+    namespace {
+
+        std::string format_lexical_error(
+            std::size_t position,
+            const std::string& lexeme,
+            const std::string& detail
+        ) {
+            std::string msg = "Lexical error at position " + std::to_string(position);
+            if (!lexeme.empty()) {
+                msg += " (" + lexeme + ")";
+            }
+            msg += ": " + detail;
+            return msg;
+        }
+
+        std::size_t extract_position_from_message(const std::string& message) {
+            const std::string key = "position ";
+            const std::size_t idx = message.find(key);
+            if (idx == std::string::npos) {
+                return 0;
+            }
+            std::size_t pos_idx = idx + key.size();
+            std::size_t value = 0;
+            bool has_digits = false;
+            while (pos_idx < message.size() &&
+                   std::isdigit(static_cast<unsigned char>(message[pos_idx]))) {
+                has_digits = true;
+                const std::size_t digit = static_cast<std::size_t>(message[pos_idx] - '0');
+                value = value * 10 + digit;
+                ++pos_idx;
+            }
+            return has_digits ? value : 0;
+        }
+
+        std::string extract_lexeme_snippet(const std::string& input, std::size_t pos) {
+            if (pos >= input.size()) {
+                return "";
+            }
+            std::ostringstream out;
+            const std::size_t max_len = 24;
+            std::size_t count = 0;
+            for (std::size_t i = pos; i < input.size() && count < max_len; ++i, ++count) {
+                const unsigned char ch = static_cast<unsigned char>(input[i]);
+                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                    if (count > 0) {
+                        break;
+                    }
+                    continue;
+                }
+                if (ch >= 0x20 && ch <= 0x7E) {
+                    out << static_cast<char>(ch);
+                } else {
+                    static const char hex[] = "0123456789ABCDEF";
+                    out << "\\x" << hex[(ch >> 4) & 0x0F] << hex[ch & 0x0F];
+                }
+            }
+            return out.str();
+        }
+
+    } // namespace
+
+    LexicalError::LexicalError(
+        std::size_t position,
+        std::string lexeme,
+        std::string detail
+    )
+        : std::runtime_error(format_lexical_error(position, lexeme, detail)),
+          position_(position),
+          lexeme_(std::move(lexeme)),
+          detail_(std::move(detail)) {}
+
+    std::size_t LexicalError::position() const noexcept {
+        return position_;
+    }
+
+    const std::string& LexicalError::lexeme() const noexcept {
+        return lexeme_;
+    }
+
+    const std::string& LexicalError::detail() const noexcept {
+        return detail_;
+    }
+
+    std::string strip_utf8_bom(const std::string& input) {
+        if (input.size() >= 3 &&
+            static_cast<unsigned char>(input[0]) == 0xEF &&
+            static_cast<unsigned char>(input[1]) == 0xBB &&
+            static_cast<unsigned char>(input[2]) == 0xBF) {
+            return input.substr(3);
+        }
+        return input;
+    }
+
+    std::uint64_t parse_num_lexeme(const std::string& lexeme) {
+        const std::string prefix = "[NUM_";
+        if (lexeme.size() < prefix.size() + 2 ||
+            lexeme.compare(0, prefix.size(), prefix) != 0 ||
+            lexeme.back() != ']') {
+            throw std::invalid_argument("Invalid TK_NUM lexeme format: " + lexeme);
+        }
+
+        std::uint64_t value = 0;
+        const std::size_t digits_end = lexeme.size() - 1;
+        for (std::size_t i = prefix.size(); i < digits_end; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(lexeme[i]);
+            if (ch < '0' || ch > '9') {
+                throw std::invalid_argument("Non-digit character in TK_NUM lexeme: " + lexeme);
+            }
+            const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+                throw std::out_of_range("TK_NUM value exceeds 64-bit unsigned range: " + lexeme);
+            }
+            value = value * 10 + digit;
+        }
+        return value;
+    }
 
     VagoLexer::VagoLexer() {
         const std::string digits = "(0|1|2|3|4|5|6|7|8|9)";
@@ -68,7 +189,16 @@ namespace vago {
     Designar::DynArray<Designar::Token> VagoLexer::tokenize(
         const std::string& input
     ) const {
-        auto scanned = lexer_.tokenize(input);
+        Designar::DynArray<Designar::Token> scanned;
+        try {
+            scanned = lexer_.tokenize(input);
+        } catch (const std::exception& error) {
+            const std::string raw_msg = error.what();
+            const std::size_t pos = extract_position_from_message(raw_msg);
+            const std::string snippet = extract_lexeme_snippet(input, pos);
+            throw LexicalError(pos, snippet, raw_msg);
+        }
+
         Designar::DynArray<Designar::Token> result;
         bool in_comment = false;
         std::size_t comment_start = 0;
@@ -78,9 +208,10 @@ namespace vago {
 
             if (token.name == "TK_COMMENT_START") {
                 if (in_comment) {
-                    throw std::runtime_error(
-                        "Nested VAGO comment at position " +
-                        std::to_string(token.position)
+                    throw LexicalError(
+                        token.position,
+                        token.lexeme,
+                        "Nested VAGO comment"
                     );
                 }
                 in_comment = true;
@@ -90,9 +221,10 @@ namespace vago {
 
             if (token.name == "TK_COMMENT_END") {
                 if (!in_comment) {
-                    throw std::runtime_error(
-                        "Unexpected [UNCROSS] at position " +
-                        std::to_string(token.position)
+                    throw LexicalError(
+                        token.position,
+                        token.lexeme,
+                        "Unexpected [UNCROSS]"
                     );
                 }
                 in_comment = false;
@@ -102,9 +234,10 @@ namespace vago {
             if (in_comment) continue;
 
             if (token.name == "TK_QUOTE") {
-                throw std::runtime_error(
-                    "Malformed or unterminated VAGO string at position " +
-                    std::to_string(token.position)
+                throw LexicalError(
+                    token.position,
+                    token.lexeme,
+                    "Malformed or unterminated VAGO string"
                 );
             }
             if (token.name == "TK_SPACE") continue;
@@ -112,9 +245,10 @@ namespace vago {
             if (token.name == "TK_SYMBOL") {
                 const std::string* name = keywords_.search(token.lexeme);
                 if (name == nullptr) {
-                    throw std::runtime_error(
-                        "Unknown VAGO gesture at position " +
-                        std::to_string(token.position) + ": " + token.lexeme
+                    throw LexicalError(
+                        token.position,
+                        token.lexeme,
+                        "Unknown VAGO gesture"
                     );
                 }
                 token.name = *name;
@@ -123,9 +257,10 @@ namespace vago {
         }
 
         if (in_comment) {
-            throw std::runtime_error(
-                "Unterminated VAGO comment starting at position " +
-                std::to_string(comment_start)
+            throw LexicalError(
+                comment_start,
+                "[CROSS_ARMS]",
+                "Unterminated VAGO comment"
             );
         }
         return result;

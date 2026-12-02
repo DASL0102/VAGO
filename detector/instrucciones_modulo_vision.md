@@ -63,6 +63,11 @@ El script soporta múltiples opciones configurables:
 | `--width` | `int` | `1280` | Ancho de resolución para la captura. |
 | `--height` | `int` | `720` | Alto de resolución para la captura. |
 | `--debounce` | `int` | `6` | Fotogramas mínimos consecutivos para confirmar un gesto (antirrebote). |
+| `--delim-end-frames` | `int` | `10` | Fotogramas sostenidos con manos bajas/ausentes para emitir `[DELIM_END]` (V03). |
+| `--eof-confirm-frames` | `int` | `12` | Fotogramas sosteniendo doble puño cerrado para confirmar fin de programa (L07/V03). |
+| `--eof-token` | `str` | `[EOF]` | Token de fin de programa (`[EOF]` o `[REST_STATE_FINAL]`). |
+| `--exit-on-eof` | `flag` | `False` | Finaliza limpiamente el detector al emitir el token de fin de programa. |
+| `--metadata-out` | `str` | `None` | Ruta de archivo JSONL para exportar metadatos `TokenEvent` (coordenadas, tiempo, confianza; V04) sin afectar `stdout`. |
 | `--mirror` | `flag` | `True` | Invierte el feed horizontalmente (comportamiento natural de espejo). |
 | `--no-mirror` | `flag` | — | Desactiva el modo espejo. |
 | `--headless` | `flag` | `False` | Ejecuta sin abrir interfaz gráfica OpenCV (servidores/CI/pipes). |
@@ -121,20 +126,34 @@ El plano de la cámara se subdivide en 6 regiones de memoria:
 
 | Token | Nombre del Gesto | Descripción Anatómica |
 | :--- | :--- | :--- |
-| `[INDEX_EXTENDED]` | Vértice / Punto | Dedo índice extendido hacia arriba; pulgar, medio, anular y meñique flexionados. |
+| `[INDEX_EXTENDED]` | Vértice / Punto | Solo dedo índice extendido en mano derecha (separado de navegación por cuadrantes de mano izquierda; V05). |
 | `[FRAME_SHAPE]` | Agrupar / Polígono | Forma de marco 'L' con pulgar e índice a 90° (unimanual) o manos entrelazadas formando marco rectangular (bimanual). |
 | `[DOT_CIRCLE]` | Círculo | Forma de 'O' uniendo la yema del pulgar y el índice, manteniendo los dedos restantes abiertos (*OK sign*). |
-| `[BLOCK_START]` | Inicio de Bloque | Palma completamente plana con los 5 dedos extendidos mirando hacia el frente (cámara). |
-| `[BLOCK_END]` | Fin de Bloque | Puño cerrado orientado hacia el frente (0 dedos extendidos). |
-| `[PALM_UP]` | Modificador (Rotación +) | Palma orientada hacia el techo (normal del plano en eje Y negativo). |
-| `[PALM_DOWN]` | Modificador (Rotación -) | Palma orientada hacia el suelo (normal del plano en eje Y positivo). |
-| `[OP_ASSIGN]` | Asignación (*Pinch*) | Pellizco uniendo las yemas de los dedos pulgar e índice/medio hacia el frente. |
-| `[C_SHAPE_LEFT]` | Delimitador Izquierdo | Dedos y pulgar arqueados en forma de 'C' con la abertura hacia la izquierda. |
-| `[C_SHAPE_RIGHT]` | Delimitador Derecho | Dedos y pulgar arqueados en forma de 'C' con la abertura hacia la derecha. |
-| `[SIDE_SWIPE]` | Separador | Movimiento o deslizamiento horizontal rápido lateral de la mano. |
-| `[DELIM_END]` | Fin de Instrucción | Bajar las manos por debajo del límite de encuadre ($y > 0.85$) o retirarlas del campo de visión tras emitir tokens. |
+| `[BLOCK_START]` | Inicio de Bloque / Corchete `{` *(nueva seña)* | **Cuernos / Rock (🤘 / 🤟):** índice y meñique extendidos, medio y anular flexionados (elimina colisión con `[NUM_5]`). |
+| `[BLOCK_END]` | Fin de Bloque / Corchete `}` *(nueva seña)* | **Shaka (🤙):** pulgar y meñique extendidos, índice, medio y anular flexionados. |
+| `[PALM_UP]` | Modificador (Rotación +) | Palma plana horizontal orientada hacia el techo (normal del plano en eje Y negativo). |
+| `[PALM_DOWN]` | Modificador (Rotación -) | Palma plana horizontal orientada hacia el suelo (normal del plano en eje Y positivo). |
+| `[OP_ASSIGN]` | Asignación (*Pinch*) | Pellizco uniendo las yemas de pulgar e índice hacia el frente (sin cerrar la mano en puño compacto). |
+| `[C_SHAPE_LEFT]` | Delimitador Izquierdo | Dedos arqueados en forma de 'C' con la abertura hacia la izquierda. |
+| `[C_SHAPE_RIGHT]` | Delimitador Derecho | Dedos arqueados en forma de 'C' con la abertura hacia la derecha. |
+| `[SIDE_SWIPE]` | Separador | Deslizamiento horizontal rápido lateral de la mano (con cooldown V01). |
+| `[REST_STATE]` | Reposo Neutro (ignorado) | Puño cerrado individual o posición neutra: pausa segura entre dígitos sin cerrar instrucción (V03). |
+| `[DELIM_END]` | Fin de Instrucción | Bajar las manos por debajo del límite ($y > 0.85$) o retirarlas de forma sostenida (`--delim-end-frames`) tras emitir tokens. |
 
-### 6.2. Gestos Dinámicos de Trayectoria Histórica
+### 6.2. Gestos Bimanuales (Prioridad 1 — V02, V07, L07)
+
+Mientras hay un gesto bimanual activo, se suprime automáticamente la emisión de cuadrantes en la mano izquierda (V02).
+
+| Token | Nombre del Gesto | Descripción Anatómica |
+| :--- | :--- | :--- |
+| `[EOF]` / `[REST_STATE_FINAL]` | Fin Deliberado de Programa *(nueva seña)* | **Doble puño cerrado sostenido** con ambas manos visibles y elevadas durante `--eof-confirm-frames` fotogramas (L07/V03). |
+| `[ARMS_CROSSED_IF]` | Condicional (`if`) | **Índices cruzados en X** (solo el índice extendido en ambas manos; desambiguado de comentarios según V07). |
+| `[CROSS_ARMS]` | Inicio de Comentario | **Palmas abiertas superpuestas/cruzadas** (4–5 dedos extendidos por mano y palmas próximas; V07). |
+| `[UNCROSS]` | Fin de Comentario | **Separar ambas palmas abiertas** ampliamente (solo activo tras `[CROSS_ARMS]`, evitando cierres sueltos; L05/V07). |
+| `[FRAME_SHAPE]` | Marco Bimanual | Pulgar e índice de ambas manos formando las esquinas opuestas de un rectángulo. |
+| `[NUM_6]`–`[NUM_10]` | Conteo Bimanual | Suma de dedos extendidos entre ambas manos separadas. |
+
+### 6.3. Gestos Dinámicos de Trayectoria Histórica
 
 El sistema rastrea las últimas 25 a 30 posiciones $(x, y)$ de la punta del dedo índice en una cola circular:
 

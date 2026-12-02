@@ -68,6 +68,11 @@ if(BUILD_TESTING)
         after_eof
         unknown_quad_7
         leading_zero_number
+        zero_number
+        num_conversion
+        utf8_bom_stripped
+        utf8_bom_rejected_raw
+        unified_lexical_error
         reused_instance
     )
     add_test(

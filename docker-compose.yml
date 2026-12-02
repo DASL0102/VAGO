@@ -1,0 +1,59 @@
+services:
+  lexer:
+    build:
+      context: .
+      dockerfile: lexer/Dockerfile
+      args:
+        DESIGNAR_REPO: ${DESIGNAR_REPO:-https://github.com/R3mmurd/DeSiGNAR.git}
+        DESIGNAR_REF: ${DESIGNAR_REF:-main}
+    image: vago-lexer:latest
+    container_name: vago-lexer
+    environment:
+      RUN_TESTS_ON_START: ${RUN_TESTS_ON_START:-1}
+    volumes:
+      - ./shared:/shared
+    command: ["--watch", "/shared/session.vago"]
+
+  detector:
+    build:
+      context: .
+      dockerfile: detector/Dockerfile
+    image: vago-detector:latest
+    container_name: vago-detector
+    depends_on:
+      - lexer
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      QT_X11_NO_MITSHM: "1"
+      VAGO_HEADLESS: ${VAGO_HEADLESS:-0}
+      VAGO_EXIT_ON_EOF: ${VAGO_EXIT_ON_EOF:-0}
+      VAGO_EOF_TOKEN: ${VAGO_EOF_TOKEN:-[EOF]}
+      VAGO_VIDEO: ${VAGO_VIDEO:-}
+    devices:
+      - "${CAMERA_DEVICE:-/dev/video0}:/dev/video0"
+    group_add:
+      - video
+    volumes:
+      - ./shared:/shared
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    stdin_open: true
+    tty: true
+
+  # Servicios de pruebas aisladas (sin cámara ni X11):
+  #   docker compose --profile test run --rm lexer-test
+  #   docker compose --profile test run --rm detector-test
+  lexer-test:
+    build:
+      context: .
+      dockerfile: lexer/Dockerfile
+    image: vago-lexer:latest
+    profiles: ["test"]
+    command: ["--test"]
+
+  detector-test:
+    build:
+      context: .
+      dockerfile: detector/Dockerfile
+    image: vago-detector:latest
+    profiles: ["test"]
+    command: ["--test"]

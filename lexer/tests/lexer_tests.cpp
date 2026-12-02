@@ -349,6 +349,15 @@ const std::vector<TestCase> cases = {
         },
         ""
     },
+    // zero_number (L08)
+    {
+        "zero_number",
+        "[NUM_0]",
+        {
+            {"TK_NUM", "[NUM_0]", 0},
+        },
+        ""
+    },
 };
 
 void verify_tokens(const Designar::DynArray<Designar::Token>& actual,
@@ -404,6 +413,93 @@ void check_reused_instance() {
     verify_tokens(lexer.tokenize(""), {});
 }
 
+void check_num_conversion() {
+    if (vago::parse_num_lexeme("[NUM_0]") != 0) {
+        throw std::runtime_error("Expected [NUM_0] to parse as 0");
+    }
+    if (vago::parse_num_lexeme("[NUM_00045]") != 45) {
+        throw std::runtime_error("Expected [NUM_00045] to parse as 45");
+    }
+    bool threw_overflow = false;
+    try {
+        (void)vago::parse_num_lexeme("[NUM_99999999999999999999999999]");
+    } catch (const std::out_of_range&) {
+        threw_overflow = true;
+    }
+    if (!threw_overflow) {
+        throw std::runtime_error("Expected overflow exception for huge TK_NUM");
+    }
+}
+
+void check_utf8_bom_stripped() {
+    const std::string with_bom = "\xEF\xBB\xBF[ID_QUAD_1] [NUM_5] [DELIM_END]";
+    const std::string stripped = vago::strip_utf8_bom(with_bom);
+    verify_tokens(
+        vago::tokenize(stripped),
+        {
+            {"TK_ID", "[ID_QUAD_1]", 0},
+            {"TK_NUM", "[NUM_5]", 12},
+            {"TK_DELIM", "[DELIM_END]", 20},
+        }
+    );
+    const std::string plain = "[ID_QUAD_2]";
+    if (vago::strip_utf8_bom(plain) != plain) {
+        throw std::runtime_error("strip_utf8_bom modified non-BOM input");
+    }
+}
+
+void check_utf8_bom_rejected_raw() {
+    const std::string with_bom = "\xEF\xBB\xBF[ID_QUAD_1]";
+    try {
+        (void)vago::tokenize(with_bom);
+    } catch (const vago::LexicalError& error) {
+        if (error.position() != 0) {
+            throw std::runtime_error("Expected BOM error at position 0");
+        }
+        if (error.lexeme().find("\\xEF") == std::string::npos) {
+            throw std::runtime_error("Expected escaped BOM byte in error lexeme");
+        }
+        return;
+    }
+    throw std::runtime_error("Expected LexicalError for raw UTF-8 BOM");
+}
+
+void check_unified_lexical_error() {
+    // Path 1: unknown bracketed gesture (TK_SYMBOL + HashMap)
+    bool caught_symbol = false;
+    try {
+        (void)vago::tokenize("[ID_QUAD_1] [BAD_GESTURE]");
+    } catch (const vago::LexicalError& error) {
+        caught_symbol = true;
+        if (error.position() != 12 || error.lexeme() != "[BAD_GESTURE]") {
+            throw std::runtime_error("Wrong position or lexeme in unknown gesture error");
+        }
+        if (std::string(error.what()).find("Lexical error at position 12") == std::string::npos) {
+            throw std::runtime_error("Unified prefix missing for unknown gesture error");
+        }
+    }
+    if (!caught_symbol) {
+        throw std::runtime_error("Expected LexicalError for unknown gesture");
+    }
+
+    // Path 2: unmatched raw characters (DeSiGNAR exception wrapped)
+    bool caught_raw = false;
+    try {
+        (void)vago::tokenize("@hello");
+    } catch (const vago::LexicalError& error) {
+        caught_raw = true;
+        if (std::string(error.what()).find("Lexical error at position") == std::string::npos) {
+            throw std::runtime_error("Unified prefix missing for unmatched character error");
+        }
+        if (error.lexeme().empty()) {
+            throw std::runtime_error("Expected non-empty offending lexeme snippet");
+        }
+    }
+    if (!caught_raw) {
+        throw std::runtime_error("Expected LexicalError for unmatched character");
+    }
+}
+
 int main(int argc, char* argv[]) {
     if (argc != 2) {
         std::cerr << "Usage: vago_lexer_tests <test-name>\n";
@@ -413,6 +509,14 @@ int main(int argc, char* argv[]) {
         const std::string name = argv[1];
         if (name == "reused_instance") {
             check_reused_instance();
+        } else if (name == "num_conversion") {
+            check_num_conversion();
+        } else if (name == "utf8_bom_stripped") {
+            check_utf8_bom_stripped();
+        } else if (name == "utf8_bom_rejected_raw") {
+            check_utf8_bom_rejected_raw();
+        } else if (name == "unified_lexical_error") {
+            check_unified_lexical_error();
         } else {
             bool found = false;
             for (const auto& test : cases) {

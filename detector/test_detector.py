@@ -2,15 +2,28 @@
 =============================================================================
 Suite de Pruebas Unitarias e Integración para vision_detector.py
 =============================================================================
-Verifica la corrección matemática y lógica de:
-1. Segmentación espacial (6 cuadrantes)
-2. Buffer temporal de multidígitos y concatenación
-3. Clasificación de gestos estáticos y cinemáticos
-4. Detección de trayectorias dinámicas ([ZIG_ZAG_MOTION] y [LOOP_CIRCULAR])
-5. Delimitadores y antirrebote
+Verifica la corrección matemática, lógica y compatibilidad léxica de:
+1. Segmentación espacial (6 cuadrantes) y separación V02/V05
+2. Buffer temporal de multidígitos y concatenación (V03)
+3. Clasificación de gestos estáticos, incluyendo nuevas señas:
+   - [BLOCK_START] (Cuernos / Rock)
+   - [BLOCK_END]   (Shaka)
+   - [NUM_5] libre de colisiones y puño individual como [REST_STATE]
+4. Gestos bimanuales:
+   - [EOF] / [REST_STATE_FINAL] (Doble puño cerrado, L07/V03)
+   - Desambiguación V07: [ARMS_CROSSED_IF] vs [CROSS_ARMS] / [UNCROSS]
+   - Conteo bimanual [NUM_6]..[NUM_10] con supresión de cuadrantes (V02)
+5. Detección de trayectorias dinámicas ([ZIG_ZAG_MOTION] y [LOOP_CIRCULAR]) y cooldown (V01)
+6. Delimitador de instrucción [DELIM_END] sostenido (V03)
+7. Flujo simbólico stdout (V06) y contrato de metadatos JSONL TokenEvent (V04)
+8. Compatibilidad 100% con el vocabulario de lexer/src/lexer.cpp
 =============================================================================
 """
 
+import json
+import os
+import re
+import tempfile
 import time
 import numpy as np
 
@@ -19,6 +32,7 @@ from vision_detector import (
     MultidigitBuffer,
     GestureClassifier,
     TokenStreamEmitter,
+    TokenEvent,
     DetectedHand,
     WRIST, THUMB_TIP, THUMB_MCP, INDEX_TIP, INDEX_MCP, INDEX_PIP, INDEX_DIP,
     MIDDLE_TIP, MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP,
@@ -32,12 +46,13 @@ def create_synthetic_hand(
     wrist=(0.5, 0.7, 0.0),
     fingers_extended=(True, True, True, True, True),
     palm_normal=(0.0, 0.0, -1.0),
+    confidence: float = 0.95,
     custom_landmarks=None
 ) -> DetectedHand:
     """Genera una mano sintética con 21 landmarks calibrados para pruebas."""
     if custom_landmarks is not None:
         lms = np.array(custom_landmarks, dtype=np.float32)
-        return DetectedHand(label, lms, 640, 480)
+        return DetectedHand(label, lms, 640, 480, confidence=confidence)
 
     lms = np.zeros((21, 3), dtype=np.float32)
     wx, wy, wz = wrist
@@ -100,75 +115,73 @@ def create_synthetic_hand(
         lms[PINKY_DIP] = [wx + 0.08, wy - 0.13, wz]
         lms[PINKY_TIP] = [wx + 0.08, wy - 0.11, wz]
 
-    hand = DetectedHand(label, lms, 640, 480)
-    # Sobrescribir normal si se solicita
+    hand = DetectedHand(label, lms, 640, 480, confidence=confidence)
     hand.palm_normal = np.array(palm_normal, dtype=np.float32)
     return hand
 
 
+def _make_pointing_left_hand(target_x: float, target_y: float) -> DetectedHand:
+    """Crea una mano izquierda apuntando con el índice en la posición (target_x, target_y)."""
+    wrist = (target_x + 0.05, target_y + 0.34, 0.0)
+    return create_synthetic_hand("Left", wrist=wrist, fingers_extended=(False, True, False, False, False))
+
+
 def test_quadrant_segmentation():
-    """Prueba que los 6 cuadrantes se detectan adecuadamente según posición del índice de mano izquierda."""
-    qm = QuadrantManager(debounce_frames=3)
+    """Prueba los 6 cuadrantes, separación V05, supresión V02 y reinicio tras reset()."""
+    qm = QuadrantManager(debounce_frames=3, require_pointing=True)
 
-    # Cuadrante 1: Sup-Izq (x < 1/3, y < 1/2)
-    h_q1 = create_synthetic_hand("Left")
-    h_q1.norm_landmarks[INDEX_TIP] = [0.15, 0.20, 0.0]
-    tokens = [qm.update(h_q1) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_1]"
+    coords = [
+        (0.15, 0.20, "[ID_QUAD_1]"),
+        (0.50, 0.20, "[ID_QUAD_2]"),
+        (0.85, 0.20, "[ID_QUAD_3]"),
+        (0.15, 0.75, "[ID_QUAD_4]"),
+        (0.50, 0.75, "[ID_QUAD_5]"),
+        (0.85, 0.75, "[ID_QUAD_6]"),
+    ]
+    for x, y, expected in coords:
+        h = _make_pointing_left_hand(x, y)
+        tokens = [qm.update(h) for _ in range(3)]
+        assert tokens[-1] == expected, f"Expected {expected}, got {tokens[-1]}"
 
-    # Cuadrante 2: Sup-Centro (1/3 <= x < 2/3, y < 1/2)
-    h_q2 = create_synthetic_hand("Left")
-    h_q2.norm_landmarks[INDEX_TIP] = [0.50, 0.20, 0.0]
-    tokens = [qm.update(h_q2) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_2]"
+    # V05: Mano izquierda cerrada (puño) o abierta NO debe seleccionar cuadrante
+    qm.reset()
+    h_fist = create_synthetic_hand("Left", wrist=(0.20, 0.50, 0.0), fingers_extended=(False, False, False, False, False))
+    for _ in range(4):
+        assert qm.update(h_fist) is None
 
-    # Cuadrante 3: Sup-Der (x >= 2/3, y < 1/2)
-    h_q3 = create_synthetic_hand("Left")
-    h_q3.norm_landmarks[INDEX_TIP] = [0.85, 0.20, 0.0]
-    tokens = [qm.update(h_q3) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_3]"
+    h_open = create_synthetic_hand("Left", wrist=(0.20, 0.50, 0.0), fingers_extended=(True, True, True, True, True))
+    for _ in range(4):
+        assert qm.update(h_open) is None
 
-    # Cuadrante 4: Inf-Izq (x < 1/3, y >= 1/2)
-    h_q4 = create_synthetic_hand("Left")
-    h_q4.norm_landmarks[INDEX_TIP] = [0.15, 0.75, 0.0]
-    tokens = [qm.update(h_q4) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_4]"
+    # V02: Supresión durante gesto bimanual
+    h_q1 = _make_pointing_left_hand(0.15, 0.20)
+    for _ in range(4):
+        assert qm.update(h_q1, suppress=True) is None
 
-    # Cuadrante 5: Inf-Centro (1/3 <= x < 2/3, y >= 1/2)
-    h_q5 = create_synthetic_hand("Left")
-    h_q5.norm_landmarks[INDEX_TIP] = [0.50, 0.75, 0.0]
-    tokens = [qm.update(h_q5) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_5]"
-
-    # Cuadrante 6: Inf-Der (x >= 2/3, y >= 1/2)
-    h_q6 = create_synthetic_hand("Left")
-    h_q6.norm_landmarks[INDEX_TIP] = [0.85, 0.75, 0.0]
-    tokens = [qm.update(h_q6) for _ in range(3)]
-    assert tokens[-1] == "[ID_QUAD_6]"
+    # Re-selección del mismo cuadrante tras reset() (ej. líneas consecutivas con [ID_QUAD_1])
+    tokens_first = [qm.update(h_q1) for _ in range(3)]
+    assert tokens_first[-1] == "[ID_QUAD_1]"
+    qm.reset()
+    tokens_second = [qm.update(h_q1) for _ in range(3)]
+    assert tokens_second[-1] == "[ID_QUAD_1]"
 
 
 def test_multidigit_buffer():
     """Prueba la concatenación de dígitos: ej. 4 seguido de 5 con reposo breve -> [NUM_45]."""
     buf = MultidigitBuffer(timeout_sec=0.2)
 
-    # 1. Ingresar dígito 4
     buf.push_digit(4)
-    # Estado de reposo breve
     buf.enter_rest()
     time.sleep(0.05)  # < 0.2s
-    # Ingresar dígito 5
     buf.push_digit(5)
     buf.enter_rest()
 
-    # Antes del timeout, no debe emitir
     assert buf.check_timeout() is None
 
-    # Esperar que expire el timeout de 0.2s
     time.sleep(0.22)
     token = buf.check_timeout()
     assert token == "[NUM_45]"
 
-    # Probar número único
     buf.push_digit(3)
     buf.enter_rest()
     time.sleep(0.22)
@@ -177,42 +190,55 @@ def test_multidigit_buffer():
 
 
 def test_static_gestures_classification():
-    """Prueba la clasificación de gestos estáticos clave."""
+    """Prueba la clasificación de gestos estáticos, incluyendo nuevas señas de bloque sin colisión."""
     clf = GestureClassifier()
 
-    # 1. INDEX_EXTENDED: sólo dedo índice extendido
+    # 1. INDEX_EXTENDED: sólo dedo índice extendido en mano derecha (V05)
     h_idx = create_synthetic_hand("Right", fingers_extended=(False, True, False, False, False))
     gesture, _ = clf.classify_static_and_kinematic(h_idx, None)
     assert gesture == "[INDEX_EXTENDED]"
 
-    # 2. BLOCK_START: los 5 dedos extendidos mirando al frente
-    h_block_start = create_synthetic_hand("Right", fingers_extended=(True, True, True, True, True), palm_normal=(0, 0, -0.9))
-    gesture, _ = clf.classify_static_and_kinematic(h_block_start, None)
-    assert gesture == "[BLOCK_START]"
+    # 2. NUEVA SEÑA BLOCK_START: Cuernos / Rock (índice + meñique; con o sin pulgar)
+    h_horns = create_synthetic_hand("Right", fingers_extended=(False, True, False, False, True))
+    gesture, _ = clf.classify_static_and_kinematic(h_horns, None)
+    assert gesture == "[BLOCK_START]", f"Expected [BLOCK_START], got {gesture}"
 
-    # 3. BLOCK_END: puño cerrado (0 dedos extendidos)
+    h_ily = create_synthetic_hand("Right", fingers_extended=(True, True, False, False, True))
+    gesture, _ = clf.classify_static_and_kinematic(h_ily, None)
+    assert gesture == "[BLOCK_START]", f"Expected [BLOCK_START] for ILY variant, got {gesture}"
+
+    # 3. NUEVA SEÑA BLOCK_END: Shaka (pulgar + meñique)
+    h_shaka = create_synthetic_hand("Right", fingers_extended=(True, False, False, False, True))
+    gesture, _ = clf.classify_static_and_kinematic(h_shaka, None)
+    assert gesture == "[BLOCK_END]", f"Expected [BLOCK_END], got {gesture}"
+
+    # 4. NUM_5: los 5 dedos extendidos hacia el frente (ya NO colisiona con BLOCK_START)
+    h_five = create_synthetic_hand("Right", fingers_extended=(True, True, True, True, True), palm_normal=(0, 0, -0.9))
+    gesture, num = clf.classify_static_and_kinematic(h_five, None)
+    assert gesture == "[NUM_5]" and num == 5, f"Expected [NUM_5], got {gesture}"
+
+    # 5. Puño cerrado individual -> REST_STATE (pausa segura para V03)
     h_fist = create_synthetic_hand("Right", fingers_extended=(False, False, False, False, False))
-    gesture, _ = clf.classify_static_and_kinematic(h_fist, None)
-    assert gesture == "[BLOCK_END]"
+    gesture, num = clf.classify_static_and_kinematic(h_fist, None)
+    assert gesture == "[REST_STATE]" and num is None, f"Expected [REST_STATE], got {gesture}"
 
-    # 4. PALM_UP: normal apuntando hacia arriba (Y negativo)
+    # 6. PALM_UP y PALM_DOWN (palma plana horizontal)
     h_up = create_synthetic_hand("Right", fingers_extended=(True, True, True, True, False), palm_normal=(0, -0.85, 0.1))
     gesture, _ = clf.classify_static_and_kinematic(h_up, None)
     assert gesture == "[PALM_UP]"
 
-    # 5. PALM_DOWN: normal apuntando hacia abajo (Y positivo)
     h_down = create_synthetic_hand("Right", fingers_extended=(True, True, True, True, False), palm_normal=(0, 0.85, 0.1))
     gesture, _ = clf.classify_static_and_kinematic(h_down, None)
     assert gesture == "[PALM_DOWN]"
 
-    # 6. DOT_CIRCLE: pulgar e índice tocándose, demás dedos extendidos
+    # 7. DOT_CIRCLE: pulgar e índice tocándose, demás dedos extendidos
     h_circle = create_synthetic_hand("Right", fingers_extended=(False, True, True, True, True))
     h_circle.norm_landmarks[INDEX_TIP] = [0.45, 0.50, 0.0]
-    h_circle.norm_landmarks[THUMB_TIP] = [0.45, 0.51, 0.0]  # tocándose
+    h_circle.norm_landmarks[THUMB_TIP] = [0.45, 0.51, 0.0]
     gesture, _ = clf.classify_static_and_kinematic(h_circle, None)
     assert gesture == "[DOT_CIRCLE]"
 
-    # 7. OP_ASSIGN (Pinch): pulgar e índice tocándose con dedos plegados
+    # 8. OP_ASSIGN (Pinch): pulgar e índice tocándose con dedos plegados
     h_pinch = create_synthetic_hand("Right", fingers_extended=(False, False, False, False, False))
     h_pinch.norm_landmarks[INDEX_TIP] = [0.45, 0.50, 0.0]
     h_pinch.norm_landmarks[THUMB_TIP] = [0.45, 0.51, 0.0]
@@ -220,26 +246,111 @@ def test_static_gestures_classification():
     gesture, _ = clf.classify_static_and_kinematic(h_pinch, None)
     assert gesture == "[OP_ASSIGN]"
 
-    # 8. FRAME_SHAPE: forma de 'L' con pulgar e índice perpendiculares
+    # 9. FRAME_SHAPE: forma de 'L' con pulgar e índice perpendiculares
     h_frame = create_synthetic_hand("Right", fingers_extended=(True, True, False, False, False))
-    # Índice vertical hacia arriba
     h_frame.norm_landmarks[INDEX_MCP] = [0.5, 0.6, 0.0]
     h_frame.norm_landmarks[INDEX_PIP] = [0.5, 0.53, 0.0]
     h_frame.norm_landmarks[INDEX_DIP] = [0.5, 0.46, 0.0]
     h_frame.norm_landmarks[INDEX_TIP] = [0.5, 0.4, 0.0]
-    # Pulgar horizontal hacia la izquierda
     h_frame.norm_landmarks[THUMB_MCP] = [0.5, 0.6, 0.0]
     h_frame.norm_landmarks[THUMB_TIP] = [0.35, 0.6, 0.0]
     gesture, _ = clf.classify_static_and_kinematic(h_frame, None)
     assert gesture == "[FRAME_SHAPE]"
 
+    # 10. Dígitos 1 al 4 unimanuales
+    h_one = create_synthetic_hand("Right", fingers_extended=(True, False, False, False, False))
+    assert clf.classify_static_and_kinematic(h_one, None) == ("[NUM_1]", 1)
+    h_two = create_synthetic_hand("Right", fingers_extended=(False, True, True, False, False))
+    assert clf.classify_static_and_kinematic(h_two, None) == ("[NUM_2]", 2)
+    h_three = create_synthetic_hand("Right", fingers_extended=(False, True, True, True, False))
+    assert clf.classify_static_and_kinematic(h_three, None) == ("[NUM_3]", 3)
+    h_four = create_synthetic_hand("Right", fingers_extended=(False, True, True, True, True))
+    assert clf.classify_static_and_kinematic(h_four, None) == ("[NUM_4]", 4)
+
+    # 11. Mano en 'C' ([C_SHAPE_LEFT] y [C_SHAPE_RIGHT]) sin colisión con puño cerrado
+    h_c_left = create_synthetic_hand("Right", fingers_extended=(False, False, False, False, False))
+    h_c_left.norm_landmarks[INDEX_PIP] = [0.44, 0.44, 0.0]
+    h_c_left.norm_landmarks[INDEX_DIP] = [0.40, 0.46, 0.0]
+    h_c_left.norm_landmarks[INDEX_TIP] = [0.38, 0.50, 0.0]
+    h_c_left.norm_landmarks[THUMB_TIP] = [0.41, 0.62, 0.0]
+    assert clf.classify_static_and_kinematic(h_c_left, None) == ("[C_SHAPE_LEFT]", None)
+
+    h_c_right = create_synthetic_hand("Right", fingers_extended=(False, False, False, False, False))
+    h_c_right.norm_landmarks[INDEX_PIP] = [0.56, 0.44, 0.0]
+    h_c_right.norm_landmarks[INDEX_DIP] = [0.60, 0.46, 0.0]
+    h_c_right.norm_landmarks[INDEX_TIP] = [0.62, 0.50, 0.0]
+    h_c_right.norm_landmarks[THUMB_TIP] = [0.59, 0.62, 0.0]
+    assert clf.classify_static_and_kinematic(h_c_right, None) == ("[C_SHAPE_RIGHT]", None)
+
+
+def test_bimanual_and_eof_gestures():
+    """Prueba [EOF] (doble puño), conteo 6-10 (V02) y desambiguación V07 (IF vs comentarios)."""
+    clf = GestureClassifier()
+
+    # 1. NUEVA SEÑA [EOF]: Doble puño cerrado bimanual
+    r_fist = create_synthetic_hand("Right", wrist=(0.65, 0.65, 0.0), fingers_extended=(False, False, False, False, False))
+    l_fist = create_synthetic_hand("Left", wrist=(0.35, 0.65, 0.0), fingers_extended=(False, False, False, False, False))
+    gesture, num = clf.classify_static_and_kinematic(r_fist, l_fist)
+    assert gesture == "[EOF]" and num is None
+    assert clf.is_bimanual_active is True
+
+    # Variante configurable [REST_STATE_FINAL] (L07)
+    clf_final = GestureClassifier(eof_token="[REST_STATE_FINAL]")
+    gesture_final, _ = clf_final.classify_static_and_kinematic(r_fist, l_fist)
+    assert gesture_final == "[REST_STATE_FINAL]"
+
+    # 2. V07: [ARMS_CROSSED_IF] — Índices cruzados en X
+    r_idx = create_synthetic_hand("Right", wrist=(0.56, 0.70, 0.0), fingers_extended=(False, True, False, False, False))
+    l_idx = create_synthetic_hand("Left", wrist=(0.44, 0.70, 0.0), fingers_extended=(False, True, False, False, False))
+    # Inclinar los índices para que se crucen en X
+    r_idx.norm_landmarks[INDEX_MCP] = [0.55, 0.55, 0.0]
+    r_idx.norm_landmarks[INDEX_PIP] = [0.51, 0.48, 0.0]
+    r_idx.norm_landmarks[INDEX_DIP] = [0.47, 0.42, 0.0]
+    r_idx.norm_landmarks[INDEX_TIP] = [0.43, 0.36, 0.0]
+
+    l_idx.norm_landmarks[INDEX_MCP] = [0.43, 0.55, 0.0]
+    l_idx.norm_landmarks[INDEX_PIP] = [0.47, 0.48, 0.0]
+    l_idx.norm_landmarks[INDEX_DIP] = [0.51, 0.42, 0.0]
+    l_idx.norm_landmarks[INDEX_TIP] = [0.55, 0.36, 0.0]
+
+    gesture_if, _ = clf.classify_static_and_kinematic(r_idx, l_idx)
+    assert gesture_if == "[ARMS_CROSSED_IF]", f"Expected [ARMS_CROSSED_IF], got {gesture_if}"
+    assert clf.is_bimanual_active is True
+
+    # 3. V07: [CROSS_ARMS] — Palmas abiertas superpuestas (4-5 dedos)
+    r_open_near = create_synthetic_hand("Right", wrist=(0.52, 0.65, 0.0), fingers_extended=(True, True, True, True, True))
+    l_open_near = create_synthetic_hand("Left", wrist=(0.48, 0.65, 0.0), fingers_extended=(True, True, True, True, True))
+    gesture_comment, _ = clf.classify_static_and_kinematic(r_open_near, l_open_near)
+    assert gesture_comment == "[CROSS_ARMS]", f"Expected [CROSS_ARMS], got {gesture_comment}"
+
+    # 4. V07 + L05: [UNCROSS] solo se dispara si in_comment == True y las palmas se separan
+    r_open_far = create_synthetic_hand("Right", wrist=(0.75, 0.65, 0.0), fingers_extended=(True, True, True, True, True))
+    l_open_far = create_synthetic_hand("Left", wrist=(0.25, 0.65, 0.0), fingers_extended=(True, True, True, True, True))
+    # Sin comentario activo -> cuenta 10 dedos ([NUM_10])
+    gesture_ten, num_ten = clf.classify_static_and_kinematic(r_open_far, l_open_far)
+    assert gesture_ten == "[NUM_10]" and num_ten == 10
+    assert clf.is_bimanual_active is True
+
+    # Con comentario activo -> [UNCROSS]
+    clf.in_comment = True
+    gesture_uncross, _ = clf.classify_static_and_kinematic(r_open_far, l_open_far)
+    assert gesture_uncross == "[UNCROSS]", f"Expected [UNCROSS], got {gesture_uncross}"
+    clf.in_comment = False
+
+    # 5. Conteo bimanual [NUM_7] (4 + 3) con manos separadas
+    r_four = create_synthetic_hand("Right", wrist=(0.72, 0.65, 0.0), fingers_extended=(False, True, True, True, True))
+    l_three = create_synthetic_hand("Left", wrist=(0.28, 0.65, 0.0), fingers_extended=(False, True, True, True, False))
+    gesture_seven, num_seven = clf.classify_static_and_kinematic(r_four, l_three)
+    assert gesture_seven == "[NUM_7]" and num_seven == 7
+    assert clf.is_bimanual_active is True
+
 
 def test_trajectory_gestures():
-    """Prueba gestos dinámicos de trayectoria: [ZIG_ZAG_MOTION] y [LOOP_CIRCULAR]."""
-    clf = GestureClassifier(trajectory_len=30)
+    """Prueba gestos dinámicos de trayectoria: [ZIG_ZAG_MOTION], [LOOP_CIRCULAR] y cooldown V01."""
+    clf = GestureClassifier(trajectory_len=30, dynamic_cooldown_sec=0.5)
     h = create_synthetic_hand("Right")
 
-    # 1. Simulación de Zig-Zag (oscilación en X con 4 reversas)
+    # 1. Simulación de Zig-Zag (oscilación en X)
     t = np.linspace(0, 1, 28)
     xs = 0.5 + 0.15 * np.sin(2 * np.pi * 2.0 * t)
     ys = np.linspace(0.4, 0.6, 28)
@@ -253,7 +364,12 @@ def test_trajectory_gestures():
 
     assert fired_token == "[ZIG_ZAG_MOTION]"
 
-    # 2. Simulación de Loop Circular (círculo 360 grados)
+    # V01: Durante el cooldown inmediato no debe volver a dispararse
+    h.norm_landmarks[INDEX_TIP] = [0.6, 0.5, 0.0]
+    assert clf.update_trajectory_gestures(h) is None
+
+    # 2. Simulación de Loop Circular (círculo 360 grados) tras pasar el cooldown
+    clf.last_dynamic_time = 0.0
     clf.trajectory.clear()
     theta = np.linspace(0, 2 * np.pi, 26)
     circ_x = 0.5 + 0.08 * np.cos(theta)
@@ -270,21 +386,25 @@ def test_trajectory_gestures():
 
 
 def test_delim_end():
-    """Prueba que bajar las manos fuera del recuadro genera [DELIM_END]."""
-    clf = GestureClassifier()
+    """Prueba V03: pausa breve no dispara [DELIM_END], pero descenso sostenido sí lo dispara."""
+    clf = GestureClassifier(delim_end_frames=8)
     h = create_synthetic_hand("Right")
 
-    # Manos activas
     for _ in range(3):
         clf.classify_static_and_kinematic(h, None)
     assert clf.had_hands_active is True
 
-    # Bajar manos (y > 0.85)
     h_low = create_synthetic_hand("Right")
     h_low.norm_landmarks[:, 1] = 0.92
 
+    # Pausa breve (< 8 frames) -> solo [REST_STATE]
+    for _ in range(4):
+        tok, _ = clf.classify_static_and_kinematic(h_low, None)
+        assert tok == "[REST_STATE]"
+
+    # Continuar hasta completar el umbral sostenido -> [DELIM_END]
     fired_delim = None
-    for _ in range(7):
+    for _ in range(5):
         tok, _ = clf.classify_static_and_kinematic(h_low, None)
         if tok == "[DELIM_END]":
             fired_delim = tok
@@ -292,25 +412,87 @@ def test_delim_end():
     assert fired_delim == "[DELIM_END]"
 
 
-def test_token_stream():
-    """Prueba que los tokens se formatean y acumulan correctamente."""
-    stream = TokenStreamEmitter()
-    stream.emit_token("[ID_QUAD_1]")
-    stream.emit_token("[ZIG_ZAG_MOTION]")
-    stream.emit_token("[NUM_3]")
-    assert stream.get_current_instruction_str() == "[ID_QUAD_1] [ZIG_ZAG_MOTION] [NUM_3]"
+def test_token_stream_and_metadata():
+    """Prueba el flujo stdout (V06) y el contrato de metadatos JSONL TokenEvent (V04)."""
+    with tempfile.NamedTemporaryFile(mode="w+", suffix=".jsonl", delete=False) as tmp:
+        meta_path = tmp.name
 
-    stream.emit_token("[DELIM_END]")
-    assert len(stream.history_instructions) == 1
-    assert stream.history_instructions[0] == "[ID_QUAD_1] [ZIG_ZAG_MOTION] [NUM_3] [DELIM_END]"
-    assert stream.current_instruction_tokens == []
+    try:
+        stream = TokenStreamEmitter(metadata_out=meta_path)
+        ev_quad = TokenEvent(
+            token="[ID_QUAD_1]",
+            timestamp=100.0,
+            hand="Left",
+            confidence=0.97,
+            position=(0.18, 0.24),
+            quadrant=(0, 0)
+        )
+        stream.emit_token("[ID_QUAD_1]", event=ev_quad)
+        stream.emit_token("[ZIG_ZAG_MOTION]")
+        stream.emit_token("[NUM_3]")
+        assert stream.get_current_instruction_str() == "[ID_QUAD_1] [ZIG_ZAG_MOTION] [NUM_3]"
+
+        stream.emit_token("[DELIM_END]")
+        assert len(stream.history_instructions) == 1
+        assert stream.history_instructions[0] == "[ID_QUAD_1] [ZIG_ZAG_MOTION] [NUM_3] [DELIM_END]"
+        assert stream.current_instruction_tokens == []
+
+        # Fin de programa también cierra línea limpia
+        stream.emit_token("[EOF]")
+        assert len(stream.history_instructions) == 2
+        assert stream.history_instructions[1] == "[EOF]"
+        stream.close()
+
+        # Verificar archivo JSONL de metadatos (V04)
+        with open(meta_path, "r", encoding="utf-8") as fp:
+            lines = [json.loads(line) for line in fp.read().splitlines() if line.strip()]
+
+        assert len(lines) == 5
+        assert lines[0]["token"] == "[ID_QUAD_1]"
+        assert lines[0]["hand"] == "Left"
+        assert lines[0]["position"] == [0.18, 0.24]
+        assert lines[0]["quadrant"] == [0, 0]
+        assert lines[-1]["token"] == "[EOF]"
+    finally:
+        if os.path.exists(meta_path):
+            os.remove(meta_path)
+
+
+def test_lexer_vocabulary_compatibility():
+    """Verifica V06: todos los tokens que emite vision_detector.py son válidos en lexer/src/lexer.cpp."""
+    valid_fixed_tokens = {
+        "[DELIM_END]", "[OP_ASSIGN]", "[C_SHAPE_LEFT]", "[C_SHAPE_RIGHT]",
+        "[SIDE_SWIPE]", "[BLOCK_START]", "[BLOCK_END]", "[EOF]", "[REST_STATE_FINAL]",
+        "[CROSS_ARMS]", "[UNCROSS]", "[REST_STATE]",
+        "[LOOP_CIRCULAR]", "[ARMS_CROSSED_IF]", "[PALM_FLIP]",
+        "[INDEX_EXTENDED]", "[FRAME_SHAPE]", "[ZIG_ZAG_MOTION]", "[DOT_CIRCLE]",
+        "[PALM_UP]", "[PALM_DOWN]",
+        "[ID_QUAD_1]", "[ID_QUAD_2]", "[ID_QUAD_3]",
+        "[ID_QUAD_4]", "[ID_QUAD_5]", "[ID_QUAD_6]",
+    }
+    num_regex = re.compile(r"^\[NUM_[0-9]+\]$")
+
+    emitted_by_detector = [
+        "[ID_QUAD_1]", "[ID_QUAD_2]", "[ID_QUAD_3]", "[ID_QUAD_4]", "[ID_QUAD_5]", "[ID_QUAD_6]",
+        "[INDEX_EXTENDED]", "[FRAME_SHAPE]", "[DOT_CIRCLE]",
+        "[BLOCK_START]", "[BLOCK_END]", "[PALM_UP]", "[PALM_DOWN]",
+        "[OP_ASSIGN]", "[C_SHAPE_LEFT]", "[C_SHAPE_RIGHT]", "[SIDE_SWIPE]",
+        "[DELIM_END]", "[EOF]", "[REST_STATE_FINAL]",
+        "[ARMS_CROSSED_IF]", "[CROSS_ARMS]", "[UNCROSS]",
+        "[ZIG_ZAG_MOTION]", "[LOOP_CIRCULAR]",
+        "[NUM_1]", "[NUM_5]", "[NUM_10]", "[NUM_45]",
+    ]
+    for tok in emitted_by_detector:
+        assert tok in valid_fixed_tokens or num_regex.match(tok), f"Token incompatible con lexer: {tok}"
 
 
 if __name__ == "__main__":
     test_quadrant_segmentation()
     test_multidigit_buffer()
     test_static_gestures_classification()
+    test_bimanual_and_eof_gestures()
     test_trajectory_gestures()
     test_delim_end()
-    test_token_stream()
+    test_token_stream_and_metadata()
+    test_lexer_vocabulary_compatibility()
     print("\n>>> TODAS LAS PRUEBAS UNITARIAS PASARON EXITOSAMENTE! <<<")

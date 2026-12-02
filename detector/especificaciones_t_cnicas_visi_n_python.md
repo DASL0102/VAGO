@@ -39,21 +39,25 @@ numpy>=1.24.0
 
 ## 4. Clasificación de Gestos y Mapeo de Tokens
 
-### 4.1. Gestos Estáticos / Posturas
-* **Vértice / Punto:** Dedo índice extendido (`landmark[8]`), demás dedos flexionados $\rightarrow$ `[INDEX_EXTENDED]`
-* **Agrupar / Polígono:** Manos entrelazadas o formando marco $\rightarrow$ `[FRAME_SHAPE]`
+### 4.1. Gestos Estáticos / Posturas y Gestos Bimanuales
+* **Vértice / Punto:** Dedo índice extendido (`landmark[8]`) en mano derecha, demás dedos flexionados $\rightarrow$ `[INDEX_EXTENDED]` (V05)
+* **Agrupar / Polígono:** Forma de marco 'L' unimanual o manos entrelazadas formando marco bimanual $\rightarrow$ `[FRAME_SHAPE]`
 * **Círculo:** Forma de 'O' con índice y pulgar $\rightarrow$ `[DOT_CIRCLE]`
-* **Inicio de Bloque:** Palma plana extendida hacia el frente $\rightarrow$ `[BLOCK_START]`
-* **Fin de Bloque:** Puño cerrado orientado al frente $\rightarrow$ `[BLOCK_END]`
+* **Inicio de Bloque / Corchete (`{`):** Seña Cuernos / Rock (índice y meñique extendidos, medio y anular flexionados) $\rightarrow$ `[BLOCK_START]` (elimina colisión con `[NUM_5]`)
+* **Fin de Bloque / Corchete (`}`):** Seña Shaka (pulgar y meñique extendidos, índice/medio/anular flexionados) $\rightarrow$ `[BLOCK_END]`
+* **Fin Deliberado de Programa:** Doble puño cerrado bimanual sostenido (`--eof-confirm-frames`) $\rightarrow$ `[EOF]` (configurable a `[REST_STATE_FINAL]`; L07/V03)
+* **Condicional (`if`):** Índices cruzados en X (bimanual) $\rightarrow$ `[ARMS_CROSSED_IF]` (desambiguado de comentarios; V07)
+* **Comentarios:** Palmas abiertas superpuestas $\rightarrow$ `[CROSS_ARMS]`; separar palmas abiertas mientras hay comentario activo $\rightarrow$ `[UNCROSS]` (V07/L05)
 * **Modificadores de Orientación:**
-  * Palma orientada hacia arriba $\rightarrow$ `[PALM_UP]` (Rotación Positiva / Horaria)
-  * Palma orientada hacia abajo $\rightarrow$ `[PALM_DOWN]` (Rotación Negativa / Antihoraria)
-* **Asignación:** Gesto de pellizco (*pinch*) uniendo yemas de los dedos $\rightarrow$ `[OP_ASSIGN]`
+  * Palma plana orientada hacia arriba $\rightarrow$ `[PALM_UP]` (Rotación Positiva / Horaria)
+  * Palma plana orientada hacia abajo $\rightarrow$ `[PALM_DOWN]` (Rotación Negativa / Antihoraria)
+* **Asignación:** Gesto de pellizco (*pinch*) uniendo yemas de pulgar e índice hacia el frente $\rightarrow$ `[OP_ASSIGN]`
 * **Delimitadores de Expresión:**
   * Mano en 'C' orientada a la izquierda $\rightarrow$ `[C_SHAPE_LEFT]`
   * Mano en 'C' orientada a la derecha $\rightarrow$ `[C_SHAPE_RIGHT]`
 * **Separador:** Deslizamiento lateral rápido de la mano $\rightarrow$ `[SIDE_SWIPE]`
-* **Fin de Instrucción:** Bajar las manos fuera del recuadro de detección $\rightarrow$ `[DELIM_END]`
+* **Reposo Neutro:** Puño cerrado individual (no se emite; pausa segura entre dígitos) $\rightarrow$ `[REST_STATE]` (V03)
+* **Fin de Instrucción:** Bajar o retirar las manos de forma sostenida (`--delim-end-frames`) tras emitir tokens $\rightarrow$ `[DELIM_END]` (V03)
 
 ### 4.2. Gestos Dinámicos (Trayectoria Histórica)
 * Mantener una cola circular (`collections.deque`) de las últimas 15 a 30 posiciones $(x, y)$ del punto clave de la mano.

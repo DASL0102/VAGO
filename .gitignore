@@ -66,6 +66,7 @@ coverage.xml
 lexer/build/
 lexer/CMakeUserPresets.json
 lexer/install/
+shared/
 # Compiled Binaries and shortcuts
 *.exe
 *.lnk

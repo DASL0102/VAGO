@@ -149,30 +149,28 @@ La ruta de instalación de DeSiGNAR es un **ejemplo local**, no un requisito del
 
 ## 6. Pruebas automatizadas
 
-El proyecto registra **28 casos de CTest**: Comprueban nombre del token, lexema, posición, errores esperados y reutilización de una instancia de `VagoLexer`.
+El proyecto registra **33 casos de CTest**: comprueban nombre del token, lexema, posición, errores léxicos unificados (`vago::LexicalError`), manejo de UTF-8 BOM (`vago::strip_utf8_bom`), conversión numérica (`vago::parse_num_lexeme`) y reutilización de una instancia de `VagoLexer`.
 
 | Grupo | Pruebas importantes |
 |---|---|
 | Vocabulario | `line`, `polygon`, `keywords`, `operators`, `char` |
 | Finalización | `eof_explicit`, `eof_final_rest`, `eof_natural`, `after_eof` |
 | Cadenas y comentarios | `string_simple`, `string_pauses`, `comment`, `repeated_lexemes` |
-| Errores | `error_unknown`, `error_raw_text`, `error_quote`, `error_comment_nested`, `unknown_quad_7` y otras |
+| Errores | `error_unknown`, `error_raw_text`, `error_quote`, `error_comment_nested`, `unknown_quad_7`, `unified_lexical_error` |
 | Casos de la propuesta | `example2_full`, `example3_full`, `example4_full` |
-| Casos límite | `empty_input`, `spaces_only`, `leading_zero_number`, `reused_instance` |
+| Casos límite y diseño (L08/L14) | `empty_input`, `spaces_only`, `leading_zero_number`, `zero_number`, `num_conversion`, `utf8_bom_stripped`, `utf8_bom_rejected_raw`, `reused_instance` |
 
 El **Ejemplo 3** valida el reconocimiento de asignaciones, condicionales, bucles, comparaciones, bloques anidados y EOF. El **Ejemplo 4** debe aprobar el análisis léxico, aunque su uso de un círculo como vértice sea **semánticamente inválido**. Esta diferencia es intencional y demuestra la separación entre fases del compilador.
 
-**Estado de verificación:** los 28 casos pasaron en una compilación independiente con **GCC/C++17 y el código fuente de DeSiGNAR proporcionado**. 
-
 ## 7. Limitaciones conocidas y trabajo futuro
 
-- El lexer recibe **etiquetas de texto**, no imágenes ni eventos directos de MediaPipe. La etapa de visión generará posteriormente los símbolos y, cuando sea necesario, metadatos espaciales.
-- Los valores numéricos aceptan de momento `0`, ceros iniciales y cantidades extensas. Validar rangos y usos geométricos es una tarea posterior.
+- El lexer recibe **etiquetas de texto**, no imágenes ni eventos directos de MediaPipe (frontera V06). El módulo de visión en `detector/vision_detector.py` genera los símbolos y, opcionalmente, metadatos espaciales JSONL (V04).
+- Los valores numéricos aceptan léxicamente `0` (`[NUM_0]`) y ceros iniciales (`[NUM_00045]`) separando validez léxica de validez geométrica (L08); se expone `vago::parse_num_lexeme()` con verificación de rango de 64 bits sin signo para fases posteriores.
 - No se aceptan texto libre (`@hello`), literales como `[QUOTE]HELLO[QUOTE]`, cadenas vacías ni espacios semánticos dentro de los nombres.
-- Los archivos `.vago` deberían guardarse como **UTF-8 sin BOM** o ASCII compatible con los lexemas definidos. No se ha implementado normalización del BOM.
-- Los errores léxicos existentes funcionan, pero aún pueden unificarse en un formato estructurado común.
-- La verificación del fin de programa y los errores **sintácticos o semánticos** no están implementados en este módulo.
-- La tabla de tipos geométricos, la generación QML y la integración de cámara se consideran etapas posteriores.
+- El adaptador de archivos en `main.cpp` normaliza encabezados UTF-8 con BOM mediante `vago::strip_utf8_bom()` (L14), mientras que `VagoLexer::tokenize()` espera cadenas UTF-8 sin BOM para preservar posiciones exactas en bytes.
+- Ambas vías de error léxico (caracteres sin patrón de DeSiGNAR y símbolos/comentarios/cadenas inválidos en `VagoLexer`) lanzan `vago::LexicalError` con formato unificado, posición y lexema de origen (L09).
+- La verificación del fin de programa (tokens tras `TK_EOF`) y los errores **sintácticos o semánticos** no están implementados en este módulo.
+- La tabla de tipos geométricos y la generación QML se consideran etapas posteriores.
 
 Las decisiones e inconsistencias adicionales de VAGO (memoria por cuadrantes, selección de vértices, propiedad geométrica, comparaciones y terminación de bucles) se documentan en el registro de diseño del proyecto y **no se resuelven artificialmente dentro del lexer**.
 
