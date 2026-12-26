@@ -1,0 +1,30 @@
+{
+  "name": "VAGO | C++17, Qt 6 & Python 3.11",
+  "build": {
+    "dockerfile": "../docker/compiler/Dockerfile",
+    "context": "..",
+    "target": "development"
+  },
+  "remoteUser": "ubuntu",
+  "updateRemoteUserUID": true,
+  "init": true,
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/VAGO,type=bind",
+  "workspaceFolder": "/workspaces/VAGO",
+  "postCreateCommand": "cmake --preset docker && cmake --build --preset docker-debug",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.cmake-tools",
+        "ms-python.python",
+        "ms-python.debugpy"
+      ],
+      "settings": {
+        "cmake.useCMakePresets": "always",
+        "cmake.configureOnOpen": false,
+        "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+        "python.defaultInterpreterPath": "/opt/vago-venv/bin/python"
+      }
+    }
+  }
+}
