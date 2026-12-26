@@ -7,7 +7,7 @@
 ---
 
 ## 1. Objetivo General
-Desarrollar un script ejecutable en Python (`vision_detector.py`) que procese el flujo de la cámara web en tiempo real, reconozca la postura y movimiento de las manos inspirados en HamNoSys, y emita la secuencia de tokens correspondiente entre corchetes (ej. `[ID_QUAD_1]`, `[ZIG_ZAG_MOTION]`, `[NUM_3]`, `[DELIM_END]`) directamente a la salida estándar (`sys.stdout`) con `flush=True` para su consumo por el compilador en C++.
+Desarrollar un script ejecutable en Python (`detector/src/vision_detector.py`) que procese el flujo de la cámara web en tiempo real, reconozca la postura y movimiento de las manos inspirados en HamNoSys, y emita la secuencia de tokens correspondiente entre corchetes (ej. `[ID_QUAD_1]`, `[ZIG_ZAG_MOTION]`, `[NUM_3]`, `[DELIM_END]`) directamente a la salida estándar (`sys.stdout`) con `flush=True` para su consumo por el compilador en C++.
 
 ---
 
@@ -83,7 +83,7 @@ numpy>=1.24.0
 ---
 
 ## 7. Entregables Esperados
-1. Código fuente completo en `vision_detector.py`.
+1. Código fuente completo en `detector/src/vision_detector.py`.
 2. Archivo `requirements.txt`.
 3. Ventana interactiva de OpenCV mostrando:
    * Video en vivo procesado.

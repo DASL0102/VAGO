@@ -1,6 +1,6 @@
 # VAGO — Guía de Prueba en Vivo con Cámara y Verificación
 
-Esta guía permite probar en una sola sesión real frente a la webcam todos los cambios del registro de diseño (`VAGO_registro_diseno_actualizado.pdf`) y las nuevas señas del sistema:
+Esta guía permite probar en una sola sesión real frente a la webcam todos los cambios del registro de diseño ([PDF](../design/VAGO_registro_diseno_actualizado.pdf)) y las nuevas señas del sistema:
 
 - Cuadrantes en mano izquierda vs. acciones en mano derecha (**V02 / V05**).
 - Multidígitos usando puño individual como reposo neutro (**V03**).
@@ -11,9 +11,9 @@ Esta guía permite probar en una sola sesión real frente a la webcam todos los 
 
 ---
 
-## 0. Levantar todo con Docker Compose (recomendado)
+## 0. Ejecución desde la raíz del repositorio con Docker Compose
 
-El proyecto incluye `docker-compose.yml`, `lexer/Dockerfile` (compila automáticamente DeSiGNAR y `vago_lexer` en C++17) y `detector/Dockerfile` (Python 3.11 + OpenCV + MediaPipe).
+El proyecto incluye `docker-compose.yml`, `docker/compiler/Dockerfile` (compila automáticamente DeSiGNAR y `vago_lexer` en C++17) y `docker/detector/Dockerfile` (Python 3.11 + OpenCV + MediaPipe).
 
 ### A. Levantar el pipeline completo en vivo (`detector` + `lexer`)
 En Linux con entorno gráfico X11, habilita el acceso de Docker a tu pantalla y levanta ambos servicios:
@@ -42,8 +42,8 @@ VAGO_HEADLESS=1 docker compose up
 
 ### B. Ejecutar solo las pruebas automatizadas en Docker (sin cámara ni X11)
 ```bash
-docker compose --profile test run --rm lexer-test
-docker compose --profile test run --rm detector-test
+docker compose --profile test run --rm --build lexer-test
+docker compose --profile test run --rm --build detector-test
 ```
 
 ### C. Analizar un archivo de ejemplo con el lexer en Docker
@@ -66,7 +66,7 @@ pip install -r detector/requirements.txt
 Ejecuta el detector guardando los tokens en `/tmp/prueba_camara.vago` y los metadatos en `/tmp/vago_meta.jsonl` (viendo los tokens en consola en tiempo real):
 
 ```bash
-python3 detector/vision_detector.py \
+python3 detector/src/vision_detector.py \
   --exit-on-eof \
   --metadata-out /tmp/vago_meta.jsonl | tee /tmp/prueba_camara.vago
 ```
@@ -142,10 +142,10 @@ Con `--exit-on-eof`, el detector emitirá `[EOF]` y cerrará la cámara automát
 3. **Validar la salida con el analizador léxico en C++ (V06):**
    ```bash
    # Linux (GCC)
-   ./lexer/build/vago_lexer /tmp/prueba_camara.vago
+   ./build/gcc/Release/vago_lexer /tmp/prueba_camara.vago
 
    # Windows (MSVC)
-   .\lexer\build\cl\Release\vago_lexer.exe prueba_camara.vago
+   .\build\cl\Release\vago_lexer.exe prueba_camara.vago
    ```
    El lexer debe tokenizar todo sin errores y descartar automáticamente el comentario `[CROSS_ARMS] [ID_QUAD_3] [UNCROSS]`.
 
@@ -155,7 +155,7 @@ Con `--exit-on-eof`, el detector emitirá `[EOF]` y cerrará la cámara automát
 
 ### Detector Python
 ```bash
-python3 detector/test_detector.py
+python3 -m detector.tests.test_detector
 ```
 
 ### Analizador léxico C++ (33 casos CTest)
@@ -163,14 +163,14 @@ Requiere CMake >= 3.28 y DeSiGNAR 4.0.0 instalados:
 
 ```bash
 # Linux (GCC/C++17)
-cmake -S lexer -B lexer/build -DCMAKE_PREFIX_PATH="/ruta/a/installed_designar"
-cmake --build lexer/build
-ctest --test-dir lexer/build --output-on-failure
+cmake --preset gcc -DCMAKE_PREFIX_PATH="/ruta/a/installed_designar"
+cmake --build --preset gcc-release
+ctest --preset gcc-release
 ```
 
 ```cmd
-:: Windows (MSVC x64, desde lexer/)
+:: Windows (MSVC x64, desde la raíz)
 cmake --preset cl -DCMAKE_PREFIX_PATH="C:/ruta/a/installed_designar"
 cmake --build --preset cl-release
-ctest --test-dir build/cl -C Release --output-on-failure
+ctest --preset cl-release
 ```

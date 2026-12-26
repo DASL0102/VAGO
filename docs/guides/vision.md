@@ -2,7 +2,7 @@
 
 **Proyecto:** Visual Actions to Geometric Output (VAGO)  
 **Módulo:** Detector de Gestos y Generador de Tokens en Tiempo Real  
-**Archivo Principal:** `vision_detector.py`  
+**Archivo Principal:** `detector/src/vision_detector.py`<br>
 **Tecnologías:** Python 3.10+, OpenCV, MediaPipe Hands, NumPy  
 
 ---
@@ -18,13 +18,14 @@ Esta salida está optimizada para ser consumida mediante tuberías (pipes) o red
 ## 2. Requisitos Previos e Instalación
 
 ### 2.1. Activar el Entorno Virtual
-Desde la raíz del proyecto `/home/dazai/VAGO`:
+Ejecuta los comandos desde la raíz del repositorio. En Linux, crea el entorno la primera vez y actívalo en cada sesión.
 
 ```bash
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 ```
 
-### 2.2. Dependencias (`requirements.txt`)
+### 2.2. Dependencias (`detector/requirements.txt`)
 Las dependencias requeridas son:
 ```text
 opencv-python>=4.8.0
@@ -34,10 +35,10 @@ numpy>=1.24.0
 
 Para instalarlas o actualizarlas en el entorno:
 ```bash
-pip install -r requirements.txt
+pip install -r detector/requirements.txt
 ```
 
-> **Nota sobre MediaPipe:** El script incorpora la clase `HandTracker`, compatible tanto con la **MediaPipe Tasks API** (`HandLandmarker`) como con la API heredada (`mp.solutions.hands`). Si el archivo de modelo `hand_landmarker.task` no está presente, se descargará automáticamente desde el repositorio oficial de Google.
+> **Nota sobre MediaPipe:** El script incorpora la clase `HandTracker`, compatible tanto con la **MediaPipe Tasks API** (`HandLandmarker`) como con la API heredada (`mp.solutions.hands`). Si el archivo de modelo `detector/models/hand_landmarker.task` no está presente, se descargará automáticamente desde el repositorio oficial de Google.
 
 ---
 
@@ -46,11 +47,11 @@ pip install -r requirements.txt
 ### 3.1. Modo Estándar con Cámara Web
 Inicia la detección interactiva con la cámara predeterminada:
 ```bash
-python vision_detector.py
+python detector/src/vision_detector.py
 ```
-O de forma directa como ejecutable:
+Para ver las opciones disponibles:
 ```bash
-./vision_detector.py
+python detector/src/vision_detector.py --help
 ```
 
 ### 3.2. Parámetros de Línea de Comandos
@@ -74,14 +75,15 @@ El script soporta múltiples opciones configurables:
 
 #### Ejemplos de Ejecución Avanzada:
 ```bash
-# Ejecutar en segundo plano consumiendo datos en una tubería hacia el compilador en C++:
-python vision_detector.py --headless | ./vago_compiler
+# Guardar una sesión hasta EOF y analizarla con el lexer compilado en Linux:
+python detector/src/vision_detector.py --headless --exit-on-eof > sesion.vago
+./build/gcc/Release/vago_lexer sesion.vago
 
 # Procesar un archivo de video con resolución específica:
-python vision_detector.py --video grabacion_gestos.mp4 --width 1920 --height 1080
+python detector/src/vision_detector.py --video grabacion_gestos.mp4 --width 1920 --height 1080
 
 # Incrementar la estabilidad del antirrebote a 8 frames:
-python vision_detector.py --debounce 8
+python detector/src/vision_detector.py --debounce 8
 ```
 
 ---
@@ -188,7 +190,7 @@ Cada token se emite con un espacio posterior a `sys.stdout` con vaciado inmediat
 
 ## 9. Pruebas Automatizadas
 
-Se incluye la suite de pruebas unitarias en `test_detector.py` que evalúa:
+Se incluye la suite de pruebas unitarias en `detector/tests/test_detector.py` que evalúa:
 * La correcta segmentación espacial de los 6 cuadrantes.
 * El buffer de multidígitos y el temporizador de concatenación.
 * La clasificación geométrica de cada postura estática.
@@ -197,7 +199,7 @@ Se incluye la suite de pruebas unitarias en `test_detector.py` que evalúa:
 
 Para ejecutar las pruebas:
 ```bash
-python test_detector.py
+python -m detector.tests.test_detector
 ```
 Salida esperada:
 ```text

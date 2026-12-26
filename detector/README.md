@@ -1,179 +1,23 @@
-# VAGO — Analizador léxico
+# Detector de gestos de VAGO
 
-**Primera entrega de Compiladores**
-**Proyecto:** *Visual Actions to Geometric Output (VAGO)*
-**Tecnología:** C++17, CMake/CTest y biblioteca **DeSiGNAR 4.0.0**
+El detector procesa imágenes de una cámara o de un video y escribe las etiquetas de gestos en la salida estándar. El modelo de MediaPipe se encuentra en `detector/models/hand_landmarker.task`. La opción `--metadata-out` permite guardar las coordenadas, el tiempo y la confianza por separado.
 
-## 1. Descripción y alcance
+Ejecuta los comandos desde la raíz de VAGO.
 
-VAGO es un lenguaje de dominio específico que representa instrucciones geométricas mediante **etiquetas simbólicas de gestos**. El objetivo del módulo actual es convertir una secuencia de estas etiquetas en tokens que puedan utilizarse en las siguientes fases del compilador.
+## Pruebas sin cámara
 
-Por ejemplo, la entrada:
-
-```text
-[ID_QUAD_1] [REST_STATE] [ZIG_ZAG_MOTION] [ID_QUAD_2] [NUM_3] [DELIM_END]
+```sh
+docker compose --profile test run --build --rm detector-test
 ```
 
-produce, sin incluir el gesto de reposo:
+## Ejecución local
 
-```text
-TK_ID      | [ID_QUAD_1]      | 0
-TK_KW_LINE | [ZIG_ZAG_MOTION] | 25
-TK_ID      | [ID_QUAD_2]      | 42
-TK_NUM     | [NUM_3]         | 54
-TK_DELIM   | [DELIM_END]     | 62
+En un entorno virtual de Python con las dependencias de visión, ejecuta el módulo de pruebas desde la raíz para que Python localice `detector.src`.
+
+```sh
+python -m pip install -r detector/requirements.txt
+python -m detector.tests.test_detector
+python detector/src/vision_detector.py --help
 ```
 
-Cada token conserva su **nombre**, **lexema original** y **posición inicial** (desplazamiento en bytes desde el principio de la cadena de entrada).
-
-**Alcance de esta entrega:** reconocimiento léxico, reclasificación de palabras reservadas, descarte de espacios/pausas/comentarios, detección de errores léxicos y pruebas automatizadas. **No** se incluyen el analizador sintáctico, la tabla de símbolos semántica, la traducción a QML ni la captura de cámara con MediaPipe.
-
-## 2. Organización del módulo
-
-La estructura del componente C++ se mantiene separada del módulo de visión escrito en Python:
-
-```text
-lexer/
-├── CMakeLists.txt
-├── CMakePresets.json
-├── CMakeUserPresets.json
-├── vcpkg.json
-├── include/
-│   └── vago/
-│       └── lexer.hpp
-├── src/
-│   ├── lexer.cpp
-│   └── main.cpp
-├── tests/
-│   └── lexer_tests.cpp
-├── examples/
-│   ├── line.vago
-│   ├── polygon.vago
-│   ├── full_example2.vago
-│   ├── full_example3.vago
-│   └── semantic_error_example4.vago
-README.md
-```
-
-Los ejemplos `line.vago` y `polygon.vago` provienen de pruebas anteriores. Los otros tres se suministran con el suit de pruebas. Los directorios de compilación (`build/`) no forman parte del código fuente.
-
-## 3. Uso de DeSiGNAR
-
-El reconocimiento léxico **no se implementa mediante un escáner propio**. Se utiliza la biblioteca exigida por la asignatura:
-
-- `Designar::Lexer`: registra expresiones regulares mediante `add_token()` y reconoce lexemas con `tokenize()`. Internamente utiliza autómatas finitos (AFN/AFD), selecciona la coincidencia más larga y resuelve empates según el orden de registro.
-- `Designar::Token`: conserva `name`, `lexeme` y `position`.
-- `Designar::HashMap`: reclasifica etiquetas genéricas (`TK_SYMBOL`) como palabras reservadas o identificadores de cuadrante.
-- `Designar::DynArray<Designar::Token>`: contiene la secuencia de tokens resultante.
-
-`vago::VagoLexer` **coordina** estos elementos, pero no reemplaza ninguna de sus implementaciones. Configura las reglas y la tabla hash una vez por instancia. También se mantiene la función `vago::tokenize()` como interfaz de conveniencia.
-
-El flujo general es:
-
-```text
-Etiquetas de gestos
-       |
-       v
-Designar::Lexer (expresiones regulares / AFD)
-       |
-       v
-Reclasificación con Designar::HashMap
-       |
-       v
-Filtrado de reposo, espacios y comentarios
-       |
-       v
-DynArray<Designar::Token>
-```
-
-## 4. Reglas léxicas y decisiones aplicadas
-
-Se preserva el vocabulario de la entrega realiza anteriormente (Grupo2_Semana7_Compiladores) y se adaptan las expresiones regulares a la sintaxis admitida por DeSiGNAR. En particular, se sustituyeron las clases `[A-Z]` y `[0-9]` por alternativas explícitas porque el motor no admite directamente esas clases ni la expresión no codiciosa `.*?`.
-
-| Categoría | Ejemplos de lexemas | Tokens |
-|---|---|---|
-| Identificadores espaciales | `[ID_QUAD_1]` … `[ID_QUAD_6]` | `TK_ID` |
-| Palabras reservadas | `[LOOP_CIRCULAR]`, `[FRAME_SHAPE]`, `[DOT_CIRCLE]` | `TK_KW_WHILE`, `TK_KW_GROUP`, `TK_KW_CIRCLE` (y las demás definidas en la tabla) |
-| Constantes numéricas | `[NUM_3]`, `[NUM_45]` | `TK_NUM` |
-| Caracteres | `[FINGER_SPELL_R]` | `TK_CHAR` |
-| Cadenas | `[QUOTE][FINGER_SPELL_H][FINGER_SPELL_I][QUOTE]` | `TK_STRING` |
-| Operadores | `[OP_ASSIGN]`, `[OP_MATH_ADD]`, `[POINT_LEFT_EQ]`, `[OP_LOGIC_AND]` | `TK_OP_ASSIGN`, `TK_OP_MATH`, `TK_OP_LESS_EQ`, `TK_OP_AND` |
-| Delimitadores | `[DELIM_END]`, `[BLOCK_START]`, `[C_SHAPE_LEFT]`, `[SIDE_SWIPE]` | `TK_DELIM`, `TK_BLOCK_START`, `TK_PAREN_OPEN`, `TK_COMMA` |
-| Fin explícito | `[EOF]`, `[REST_STATE_FINAL]` | `TK_EOF` |
-
-**Palabras reservadas.** Los gestos de acción, control y modificadores se reconocen inicialmente mediante `TK_SYMBOL` y se reclasifican con `Designar::HashMap`. Si la etiqueta tiene formato válido pero no existe en el vocabulario, se informa un error léxico.
-
-**Cadenas.** Una cadena contiene al menos un gesto `[FINGER_SPELL_A]` … `[FINGER_SPELL_Z]` entre dos `[QUOTE]`. Entre las letras se admiten espacios de entrada y `[REST_STATE]`. El token resultante mantiene la secuencia simbólica; **todavía no se decodifica** a texto legible. Ejemplo válido: `[QUOTE][FINGER_SPELL_H][FINGER_SPELL_I][QUOTE]`. La forma `[QUOTE]HI[QUOTE]` no está admitida.
-
-**Comentarios.** Se ignora el contenido entre `[CROSS_ARMS]` y `[UNCROSS]`. Se detectan comentarios anidados, comentarios sin cierre y cierres sueltos. Los marcadores internos no se entregan al analizador sintáctico. Solo pueden contener caracteres que el lexer de DeSiGNAR pueda reconocer; por ejemplo, `@hello` provoca un error incluso dentro de un comentario.
-
-**Tres conceptos distintos de finalización:**
-
-| Evento | Tratamiento actual |
-|---|---|
-| `[DELIM_END]` | Finaliza una instrucción; genera `TK_DELIM` |
-| `[REST_STATE]` | Pausa ordinaria; se ignora |
-| `[EOF]` o `[REST_STATE_FINAL]` | Final explícito de programa; genera `TK_EOF` |
-| Fin físico del archivo/cadena | Termina la lectura, **sin crear automáticamente** `TK_EOF` |
-
-Actualmente el lexer **no rechaza** por sí mismo los tokens que aparezcan después de `TK_EOF`: esa validación corresponderá a una etapa posterior de control de entrada o análisis sintáctico.
-
-## 5. Requisitos y compilación
-
-- Compilador compatible con **C++17**.
-- CMake 3.28 o posterior.
-- Biblioteca **DeSiGNAR 4.0.0** compilada e instalada para la arquitectura y compilador correspondientes.
-- El módulo incorpora **CTest**, incluido con CMake, para las pruebas automatizadas. No se requiere un framework de pruebas adicional.
-
-### Ejemplo en Windows con MSVC x64
-
-Abrir un terminal de desarrollo y situarse dentro de `lexer/`:
-
-```cmd
-cmake --preset cl -DCMAKE_PREFIX_PATH="C:/path/to/installed_designar"
-cmake --build --preset cl-release
-ctest --test-dir build/cl -C Release --output-on-failure
-```
-
-Para analizar archivos de ejemplo:
-
-```cmd
-.\build\cl\Release\vago_lexer.exe .\examples\line.vago
-.\build\cl\Release\vago_lexer.exe .\examples\full_example2.vago
-.\build\cl\Release\vago_lexer.exe .\examples\semantic_error_example4.vago
-```
-
-La ruta de instalación de DeSiGNAR es un **ejemplo local**, no un requisito del repositorio: debe sustituirse si la biblioteca está instalada en otra ubicación.
-
-**Nota sobre Debug/Release en Windows:** la instalación local disponible de DeSiGNAR fue compilada con el runtime Release (`/MD`). Por ello se utiliza `cl-release`. Para compilar VAGO con un runtime Debug (`/MDd`) es necesario disponer de una variante compatible de DeSiGNAR; la configuración incorrecta produce el error de enlazado `LNK2038`.
-
-## 6. Pruebas automatizadas
-
-El proyecto registra **33 casos de CTest**: comprueban nombre del token, lexema, posición, errores léxicos unificados (`vago::LexicalError`), manejo de UTF-8 BOM (`vago::strip_utf8_bom`), conversión numérica (`vago::parse_num_lexeme`) y reutilización de una instancia de `VagoLexer`.
-
-| Grupo | Pruebas importantes |
-|---|---|
-| Vocabulario | `line`, `polygon`, `keywords`, `operators`, `char` |
-| Finalización | `eof_explicit`, `eof_final_rest`, `eof_natural`, `after_eof` |
-| Cadenas y comentarios | `string_simple`, `string_pauses`, `comment`, `repeated_lexemes` |
-| Errores | `error_unknown`, `error_raw_text`, `error_quote`, `error_comment_nested`, `unknown_quad_7`, `unified_lexical_error` |
-| Casos de la propuesta | `example2_full`, `example3_full`, `example4_full` |
-| Casos límite y diseño (L08/L14) | `empty_input`, `spaces_only`, `leading_zero_number`, `zero_number`, `num_conversion`, `utf8_bom_stripped`, `utf8_bom_rejected_raw`, `reused_instance` |
-
-El **Ejemplo 3** valida el reconocimiento de asignaciones, condicionales, bucles, comparaciones, bloques anidados y EOF. El **Ejemplo 4** debe aprobar el análisis léxico, aunque su uso de un círculo como vértice sea **semánticamente inválido**. Esta diferencia es intencional y demuestra la separación entre fases del compilador.
-
-## 7. Limitaciones conocidas y trabajo futuro
-
-- El lexer recibe **etiquetas de texto**, no imágenes ni eventos directos de MediaPipe (frontera V06). El módulo de visión en `detector/vision_detector.py` genera los símbolos y, opcionalmente, metadatos espaciales JSONL (V04).
-- Los valores numéricos aceptan léxicamente `0` (`[NUM_0]`) y ceros iniciales (`[NUM_00045]`) separando validez léxica de validez geométrica (L08); se expone `vago::parse_num_lexeme()` con verificación de rango de 64 bits sin signo para fases posteriores.
-- No se aceptan texto libre (`@hello`), literales como `[QUOTE]HELLO[QUOTE]`, cadenas vacías ni espacios semánticos dentro de los nombres.
-- El adaptador de archivos en `main.cpp` normaliza encabezados UTF-8 con BOM mediante `vago::strip_utf8_bom()` (L14), mientras que `VagoLexer::tokenize()` espera cadenas UTF-8 sin BOM para preservar posiciones exactas en bytes.
-- Ambas vías de error léxico (caracteres sin patrón de DeSiGNAR y símbolos/comentarios/cadenas inválidos en `VagoLexer`) lanzan `vago::LexicalError` con formato unificado, posición y lexema de origen (L09).
-- La verificación del fin de programa (tokens tras `TK_EOF`) y los errores **sintácticos o semánticos** no están implementados en este módulo.
-- La tabla de tipos geométricos y la generación QML se consideran etapas posteriores.
-
-Las decisiones e inconsistencias adicionales de VAGO (memoria por cuadrantes, selección de vértices, propiedad geométrica, comparaciones y terminación de bucles) se documentan en el registro de diseño del proyecto y **no se resuelven artificialmente dentro del lexer**.
-
-## 8. Referencia de la especificación
-
-El desarrollo se basa en la propuesta *Visual Actions to Geometric Output (VAGO)*, **Grupo 2, Semana 7 — Compiladores**, Universidad de Los Andes (octubre de 2026): sección 3 (reglas léxicas), tabla de palabras reservadas y los cuatro ejemplos de las páginas 12 a 19. Las diferencias de representación respecto a las expresiones regulares originales se explicitan en este README.
+Consulta la [guía de visión](../docs/guides/vision.md) para configurar el detector y la [prueba en vivo](../docs/guides/modo_prueba.md) para verificar la integración con el lexer.
