@@ -1,5 +1,5 @@
 {
-  "name": "rocket",
+  "name": "vago",
   "version": "0.1.0",
   "dependencies": [
     "fmt"

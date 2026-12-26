@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "${1:-}" = "--test" ]; then
-    exec python3 /app/test_detector.py
+    exec python3 -m detector.tests.test_detector
 fi
 
 STREAM_FILE="${VAGO_STREAM_FILE:-/shared/session.vago}"
@@ -34,4 +34,4 @@ fi
 echo "[vago-detector] Iniciando detección. Tokens -> ${STREAM_FILE} | Metadatos -> ${METADATA_FILE}" >&2
 
 # stdbuf -oL garantiza vaciado línea a línea para que el contenedor lexer procese cada instrucción al instante
-python3 /app/vision_detector.py "${ARGS[@]}" "$@" | stdbuf -oL tee -a "${STREAM_FILE}"
+python3 /app/detector/src/vision_detector.py "${ARGS[@]}" "$@" | stdbuf -oL tee -a "${STREAM_FILE}"

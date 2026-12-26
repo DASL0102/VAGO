@@ -209,7 +209,7 @@ class HandTracker:
 
     def _init_tasks_api(self):
         script_dir = os.path.dirname(os.path.abspath(__file__))
-        model_path = os.path.join(script_dir, MODEL_FILENAME)
+        model_path = os.path.join(os.path.dirname(script_dir), "models", MODEL_FILENAME)
 
         if not os.path.exists(model_path):
             sys.stderr.write(f"[INFO] Descargando modelo MediaPipe HandLandmarker a {model_path}...\n")

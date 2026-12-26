@@ -16,7 +16,7 @@ Verifica la corrección matemática, lógica y compatibilidad léxica de:
 5. Detección de trayectorias dinámicas ([ZIG_ZAG_MOTION] y [LOOP_CIRCULAR]) y cooldown (V01)
 6. Delimitador de instrucción [DELIM_END] sostenido (V03)
 7. Flujo simbólico stdout (V06) y contrato de metadatos JSONL TokenEvent (V04)
-8. Compatibilidad 100% con el vocabulario de lexer/src/lexer.cpp
+8. Compatibilidad 100% con el vocabulario de compiler/lexer/src/lexer.cpp
 =============================================================================
 """
 
@@ -27,7 +27,7 @@ import tempfile
 import time
 import numpy as np
 
-from vision_detector import (
+from detector.src.vision_detector import (
     QuadrantManager,
     MultidigitBuffer,
     GestureClassifier,
@@ -459,7 +459,7 @@ def test_token_stream_and_metadata():
 
 
 def test_lexer_vocabulary_compatibility():
-    """Verifica V06: todos los tokens que emite vision_detector.py son válidos en lexer/src/lexer.cpp."""
+    """Verifica V06: todos los tokens que emite vision_detector.py son válidos en compiler/lexer/src/lexer.cpp."""
     valid_fixed_tokens = {
         "[DELIM_END]", "[OP_ASSIGN]", "[C_SHAPE_LEFT]", "[C_SHAPE_RIGHT]",
         "[SIDE_SWIPE]", "[BLOCK_START]", "[BLOCK_END]", "[EOF]", "[REST_STATE_FINAL]",

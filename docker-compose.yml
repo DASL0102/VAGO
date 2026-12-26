@@ -1,11 +1,11 @@
 services:
   lexer:
-    build:
+    build: &lexer-build
       context: .
-      dockerfile: lexer/Dockerfile
+      dockerfile: docker/compiler/Dockerfile
       args:
-        DESIGNAR_REPO: ${DESIGNAR_REPO:-https://github.com/R3mmurd/DeSiGNAR.git}
-        DESIGNAR_REF: ${DESIGNAR_REF:-main}
+        - DESIGNAR_REPO
+        - DESIGNAR_REF
     image: vago-lexer:latest
     container_name: vago-lexer
     environment:
@@ -15,9 +15,9 @@ services:
     command: ["--watch", "/shared/session.vago"]
 
   detector:
-    build:
+    build: &detector-build
       context: .
-      dockerfile: detector/Dockerfile
+      dockerfile: docker/detector/Dockerfile
     image: vago-detector:latest
     container_name: vago-detector
     network_mode: host
@@ -44,20 +44,16 @@ services:
     tty: true
 
   # Servicios de pruebas aisladas (sin cámara ni X11):
-  #   docker compose --profile test run --rm lexer-test
-  #   docker compose --profile test run --rm detector-test
+  #   docker compose --profile test run --build --rm lexer-test
+  #   docker compose --profile test run --build --rm detector-test
   lexer-test:
-    build:
-      context: .
-      dockerfile: lexer/Dockerfile
+    build: *lexer-build
     image: vago-lexer:latest
     profiles: ["test"]
     command: ["--test"]
 
   detector-test:
-    build:
-      context: .
-      dockerfile: detector/Dockerfile
+    build: *detector-build
     image: vago-detector:latest
     profiles: ["test"]
     command: ["--test"]

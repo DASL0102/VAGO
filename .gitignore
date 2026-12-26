@@ -63,9 +63,6 @@ coverage.xml
 *.mkv
 
 # =============== Vago ===============
-lexer/build/
-lexer/CMakeUserPresets.json
-lexer/install/
 shared/
 # Compiled Binaries and shortcuts
 *.exe

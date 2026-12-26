@@ -1,10 +1,11 @@
 .git
 .gitignore
-*.pdf
+docs
 **/__pycache__
 **/*.pyc
-venv
-.venv
-lexer/build
-lexer/install
+**/venv
+**/.venv
+**/build
+**/install
+**/CMakeUserPresets.json
 shared
