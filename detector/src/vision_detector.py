@@ -364,6 +364,13 @@ class QuadrantManager:
         self._absent_counter = 0
 
     @staticmethod
+    def point_to_quadrant(x: float, y: float) -> Tuple[int, int]:
+        """Mapea una coordenada visual normalizada [0, 1] a su celda (fila, col) 2x3."""
+        row = 0 if y < 0.5 else 1
+        col = 0 if x < (1.0 / 3.0) else (1 if x < (2.0 / 3.0) else 2)
+        return (row, col)
+
+    @staticmethod
     def _is_pointing_hand(hand: DetectedHand) -> bool:
         """Verifica que la mano izquierda esté señalando con el dedo índice (V05)."""
         _, states = GestureClassifier.count_extended_fingers(hand)
@@ -402,10 +409,7 @@ class QuadrantManager:
         x, y = float(idx_tip[0]), float(idx_tip[1])
         self.last_position = (x, y)
 
-        # Determinar fila (0: superior, 1: inferior)
-        row = 0 if y < 0.5 else 1
-        # Determinar columna (0: izquierda, 1: centro, 2: derecha)
-        col = 0 if x < (1.0 / 3.0) else (1 if x < (2.0 / 3.0) else 2)
+        row, col = self.point_to_quadrant(x, y)
 
         self.active_grid_pos = (row, col)
         quad_token = QUADRANT_TOKENS.get((row, col), None)
@@ -449,26 +453,29 @@ class MultidigitBuffer:
         digit: int,
         hand: str = "Right",
         confidence: float = 1.0,
-        position: Optional[Tuple[float, float]] = None
+        position: Optional[Tuple[float, float]] = None,
+        now: Optional[float] = None
     ):
         """Agrega un dígito detectado al buffer."""
+        ts = time.time() if now is None else now
         self.digits.append(digit)
-        self.last_digit_time = time.time()
+        self.last_digit_time = ts
         self.in_rest_window = False
         self.last_hand = hand
         self.last_confidence = confidence
         self.last_position = position
 
-    def enter_rest(self):
+    def enter_rest(self, now: Optional[float] = None):
         """Notifica que el sistema entró en estado de reposo neutro."""
         if self.digits and not self.in_rest_window:
             self.in_rest_window = True
-            self.last_digit_time = time.time()
+            self.last_digit_time = time.time() if now is None else now
 
-    def check_timeout(self) -> Optional[str]:
+    def check_timeout(self, now: Optional[float] = None) -> Optional[str]:
         """Verifica si expiró el tiempo de concatenación de dígitos."""
         if self.digits and self.in_rest_window:
-            if time.time() - self.last_digit_time >= self.timeout_sec:
+            ts = time.time() if now is None else now
+            if ts - self.last_digit_time >= self.timeout_sec:
                 return self.flush()
         return None
 
@@ -485,10 +492,11 @@ class MultidigitBuffer:
     def is_active(self) -> bool:
         return len(self.digits) > 0
 
-    def get_preview(self) -> str:
+    def get_preview(self, now: Optional[float] = None) -> str:
         if not self.digits:
             return ""
-        elapsed = time.time() - self.last_digit_time if self.in_rest_window else 0.0
+        ts = time.time() if now is None else now
+        elapsed = ts - self.last_digit_time if self.in_rest_window else 0.0
         remaining = max(0.0, self.timeout_sec - elapsed)
         digits_str = "".join(str(d) for d in self.digits)
         return f"NUM_{digits_str} ({remaining:.1f}s)"
@@ -516,7 +524,8 @@ class GestureClassifier:
         trajectory_len: int = 25,
         delim_end_frames: int = 10,
         dynamic_cooldown_sec: float = 0.6,
-        eof_token: str = "[EOF]"
+        eof_token: str = "[EOF]",
+        delim_end_sec: Optional[float] = None
     ):
         if eof_token not in EOF_TOKENS:
             raise ValueError(f"eof_token inválido: {eof_token}. Usa uno de {EOF_TOKENS}.")
@@ -528,9 +537,10 @@ class GestureClassifier:
         # Historial de velocidad lateral para [SIDE_SWIPE]
         self.swipe_history: deque = deque(maxlen=8)
 
-        # Anti-rebote y cooldown (V01)
+        # Anti-rebote y cooldown (V01, V08)
         self.debounce_frames = 6
         self.delim_end_frames = delim_end_frames
+        self.delim_end_sec = delim_end_sec
         self.dynamic_cooldown_sec = dynamic_cooldown_sec
         self.last_dynamic_time: float = 0.0
         self.eof_token: str = eof_token
@@ -542,6 +552,53 @@ class GestureClassifier:
         # Seguimiento de manos presentes para [DELIM_END] (V03)
         self.had_hands_active: bool = False
         self.hands_absent_counter: int = 0
+        self.hands_absent_since: Optional[float] = None
+
+    def clear_trajectory(self):
+        """Limpia el historial de trayectoria dinámica (V01/V03)."""
+        self.trajectory.clear()
+        self.timestamps.clear()
+
+    @staticmethod
+    def _is_hand_elevated(hand: Optional[DetectedHand], y_threshold: float = 0.85) -> bool:
+        """Retorna True si la mano está presente y elevada por encima del umbral de reposo."""
+        if hand is None:
+            return False
+        return float(np.mean(hand.norm_landmarks[:, 1])) < y_threshold
+
+    @classmethod
+    def is_valid_trajectory_posture(cls, right_hand: Optional[DetectedHand]) -> bool:
+        """
+        Retorna True solo si la mano derecha está en una postura válida de trazado
+        (elevada, índice extendido, sin puño cerrado, sin conteo multifinger ni pellizco).
+        """
+        if not cls._is_hand_elevated(right_hand):
+            return False
+        assert right_hand is not None
+        ext_count, states = cls.count_extended_fingers(right_hand)
+        if cls._is_closed_fist(right_hand, ext_count):
+            return False
+        _, idx_ext, mid_ext, ring_ext, pinky_ext = states
+        if not (idx_ext and not mid_ext and not ring_ext and not pinky_ext):
+            return False
+        lms = right_hand.norm_landmarks
+        d_thumb_idx = float(np.linalg.norm(lms[THUMB_TIP] - lms[INDEX_TIP]))
+        if d_thumb_idx < 0.40 * right_hand.palm_scale:
+            return False
+        return True
+
+    def is_tracing_motion(self) -> bool:
+        """Indica si el índice en postura de trazado está desplazándose activamente."""
+        if len(self.trajectory) < 3:
+            return False
+        recent = np.array(list(self.trajectory)[-6:], dtype=np.float32)
+        span = float(np.hypot(
+            np.max(recent[:, 0]) - np.min(recent[:, 0]),
+            np.max(recent[:, 1]) - np.min(recent[:, 1])
+        ))
+        step_dists = np.hypot(np.diff(recent[:, 0]), np.diff(recent[:, 1]))
+        avg_step = float(np.mean(step_dists)) if len(step_dists) > 0 else 0.0
+        return span > 0.035 or avg_step > 0.010
 
     @staticmethod
     def _is_finger_extended(lms: np.ndarray, tip_idx: int, pip_idx: int, mcp_idx: int, palm_scale: float) -> bool:
@@ -631,42 +688,48 @@ class GestureClassifier:
     def classify_static_and_kinematic(
         self,
         right_hand: Optional[DetectedHand],
-        left_hand: Optional[DetectedHand]
+        left_hand: Optional[DetectedHand],
+        now: Optional[float] = None
     ) -> Tuple[str, Optional[int]]:
         """
         Clasifica la postura estática actual, bimanual o gesto cinemático de acción.
         Retorna (token_gesture, digit_value_if_numeric).
         """
+        ts = time.time() if now is None else now
         self.is_bimanual_active = False
 
         # 0. Evaluación de ausencia o descenso sostenido de manos ([DELIM_END] — V03)
-        all_hands_low = True
         present_hands = [h for h in (right_hand, left_hand) if h is not None]
-
-        if present_hands:
-            for h in present_hands:
-                if float(np.mean(h.norm_landmarks[:, 1])) < 0.85:
-                    all_hands_low = False
-                    break
-        else:
-            all_hands_low = True
+        right_elevated = self._is_hand_elevated(right_hand)
+        left_elevated = self._is_hand_elevated(left_hand)
+        all_hands_low = not (right_elevated or left_elevated)
 
         if all_hands_low and self.had_hands_active:
             self.hands_absent_counter += 1
-            if self.hands_absent_counter >= self.delim_end_frames:
+            if self.hands_absent_since is None:
+                self.hands_absent_since = ts
+            frames_ready = self.hands_absent_counter >= self.delim_end_frames
+            time_ready = (
+                self.delim_end_sec is None
+                or (ts - self.hands_absent_since) >= self.delim_end_sec
+            )
+            if frames_ready and time_ready:
                 self.had_hands_active = False
                 self.hands_absent_counter = 0
+                self.hands_absent_since = None
                 return "[DELIM_END]", None
             return "[REST_STATE]", None
 
         if present_hands and not all_hands_low:
             self.had_hands_active = True
             self.hands_absent_counter = 0
+            self.hands_absent_since = None
 
         # =====================================================================
         # PRIORIDAD 1: GESTOS BIMANUALES (V02, V07, L07)
+        # Exige explícitamente que AMBAS manos estén elevadas (y < 0.85).
         # =====================================================================
-        if right_hand is not None and left_hand is not None and not all_hands_low:
+        if right_elevated and left_elevated and right_hand is not None and left_hand is not None:
             r_lms = right_hand.norm_landmarks
             l_lms = left_hand.norm_landmarks
             r_count, r_states = self.count_extended_fingers(right_hand)
@@ -727,7 +790,7 @@ class GestureClassifier:
         # =====================================================================
         # PRIORIDAD 3: ACCIONES UNIMANUALES EN MANO DOMINANTE (DERECHA)
         # =====================================================================
-        if right_hand is None:
+        if not right_elevated or right_hand is None:
             return "[REST_STATE]", None
 
         lms = right_hand.norm_landmarks
@@ -736,19 +799,22 @@ class GestureClassifier:
         thumb_ext, idx_ext, mid_ext, ring_ext, pinky_ext = states
 
         # 1. Separador: Deslizamiento lateral rápido ([SIDE_SWIPE]) con cooldown (V01)
-        now = time.time()
-        curr_x = float(lms[INDEX_MCP, 0])
-        curr_y = float(lms[INDEX_MCP, 1])
-        self.swipe_history.append((curr_x, curr_y, now))
-        if len(self.swipe_history) >= 4 and (now - self.last_dynamic_time >= self.dynamic_cooldown_sec):
-            dx = self.swipe_history[-1][0] - self.swipe_history[0][0]
-            dy = self.swipe_history[-1][1] - self.swipe_history[0][1]
-            dt = max(self.swipe_history[-1][2] - self.swipe_history[0][2], 0.001)
-            vx = abs(dx) / dt
-            if abs(dx) > 0.16 and abs(dx) > 1.6 * abs(dy) and vx > 0.6:
-                self.swipe_history.clear()
-                self.last_dynamic_time = now
-                return "[SIDE_SWIPE]", None
+        # No se evalúa en postura de índice extendido para no interferir con [ZIG_ZAG_MOTION]/[LOOP_CIRCULAR].
+        if self.is_valid_trajectory_posture(right_hand):
+            self.swipe_history.clear()
+        else:
+            curr_x = float(lms[INDEX_MCP, 0])
+            curr_y = float(lms[INDEX_MCP, 1])
+            self.swipe_history.append((curr_x, curr_y, ts))
+            if len(self.swipe_history) >= 4 and (ts - self.last_dynamic_time >= self.dynamic_cooldown_sec):
+                dx = self.swipe_history[-1][0] - self.swipe_history[0][0]
+                dy = self.swipe_history[-1][1] - self.swipe_history[0][1]
+                dt = max(self.swipe_history[-1][2] - self.swipe_history[0][2], 0.001)
+                vx = abs(dx) / dt
+                if abs(dx) > 0.16 and abs(dx) > 1.6 * abs(dy) and vx > 0.6:
+                    self.swipe_history.clear()
+                    self.last_dynamic_time = ts
+                    return "[SIDE_SWIPE]", None
 
         # 2. Puño cerrado individual -> Estado de reposo neutro [REST_STATE] (V03)
         # Se evalúa antes del pellizco para evitar que un puño cerrado dispare [OP_ASSIGN].
@@ -816,25 +882,31 @@ class GestureClassifier:
 
         return "[REST_STATE]", None
 
-    def update_trajectory_gestures(self, right_hand: Optional[DetectedHand]) -> Optional[str]:
+    def update_trajectory_gestures(
+        self,
+        right_hand: Optional[DetectedHand],
+        allow_trajectory: bool = True,
+        now: Optional[float] = None
+    ) -> Optional[str]:
         """
         Analiza el historial de la trayectoria de la punta del índice para detectar:
         - [ZIG_ZAG_MOTION]: Oscilaciones horizontales repetidas en X.
         - [LOOP_CIRCULAR]: Giro circular continuo en el plano.
-        Aplica cooldown temporal para evitar disparos duplicados (V01).
+        Solo acumula puntos en postura válida de trazado y fuera de transiciones
+        numéricas/bimanuales para evitar falsos positivos (V01/V03).
         """
-        if right_hand is None:
-            self.trajectory.clear()
-            self.timestamps.clear()
+        if not allow_trajectory or not self.is_valid_trajectory_posture(right_hand):
+            self.clear_trajectory()
             return None
 
-        now = time.time()
-        if now - self.last_dynamic_time < self.dynamic_cooldown_sec:
+        assert right_hand is not None
+        ts = time.time() if now is None else now
+        if ts - self.last_dynamic_time < self.dynamic_cooldown_sec:
             return None
 
         idx_tip = right_hand.norm_landmarks[INDEX_TIP]
         self.trajectory.append((float(idx_tip[0]), float(idx_tip[1])))
-        self.timestamps.append(now)
+        self.timestamps.append(ts)
 
         if len(self.trajectory) < 14:
             return None
@@ -855,8 +927,8 @@ class GestureClassifier:
             sign_changes = int(np.sum(np.diff(nonzero_signs) != 0))
             total_x_span = float(np.max(xs) - np.min(xs))
             if sign_changes >= 2 and total_x_span > 0.10:
-                self.trajectory.clear()
-                self.last_dynamic_time = now
+                self.clear_trajectory()
+                self.last_dynamic_time = ts
                 return "[ZIG_ZAG_MOTION]"
 
         # 2. Detección de Bucle Circular [LOOP_CIRCULAR]
@@ -872,8 +944,8 @@ class GestureClassifier:
             cumulative_angle = float(np.sum(dtheta))
 
             if abs(cumulative_angle) >= 1.50 * np.pi:
-                self.trajectory.clear()
-                self.last_dynamic_time = now
+                self.clear_trajectory()
+                self.last_dynamic_time = ts
                 return "[LOOP_CIRCULAR]"
 
         return None
@@ -887,11 +959,12 @@ class TokenStreamEmitter:
     Gestiona la emisión limpia de tokens simbólicos a sys.stdout (V06) y,
     opcionalmente, escribe metadatos estructurados TokenEvent a un archivo JSONL (V04).
     """
-    def __init__(self, metadata_out: Optional[str] = None):
+    def __init__(self, metadata_out: Optional[str] = None, truncate_metadata: bool = False):
         self.current_instruction_tokens: List[str] = []
         self.history_instructions: deque = deque(maxlen=4)
         self.events_log: deque = deque(maxlen=64)
-        self._metadata_fp = open(metadata_out, "a", encoding="utf-8") if metadata_out else None
+        mode = "w" if truncate_metadata else "a"
+        self._metadata_fp = open(metadata_out, mode, encoding="utf-8") if metadata_out else None
 
     def emit_token(self, token: str, event: Optional[TokenEvent] = None):
         """Emite un token individual a stdout y registra metadatos si están activos."""
@@ -1101,14 +1174,15 @@ class ModernVisualizer:
 
 
 # =============================================================================
-# BUCLE PRINCIPAL DE EJECUCIÓN
+# BUCLE PRINCIPAL DE EJECUCIÓN Y MÁQUINA DE ESTADOS DE SESIÓN
 # =============================================================================
 def _build_event(
     token: str,
     right_hand: Optional[DetectedHand],
     left_hand: Optional[DetectedHand],
     hand_role: str,
-    quadrant: Optional[Tuple[int, int]] = None
+    quadrant: Optional[Tuple[int, int]] = None,
+    timestamp: Optional[float] = None
 ) -> TokenEvent:
     """Construye un TokenEvent con metadatos geométricos y de confianza (V04)."""
     pos: Optional[Tuple[float, float]] = None
@@ -1121,6 +1195,8 @@ def _build_event(
         tip = right_hand.norm_landmarks[INDEX_TIP]
         pos = (float(tip[0]), float(tip[1]))
         conf = right_hand.confidence
+        if token == "[INDEX_EXTENDED]" and quadrant is None:
+            quadrant = QuadrantManager.point_to_quadrant(pos[0], pos[1])
     elif hand_role == "Both" and right_hand is not None and left_hand is not None:
         r_mid = right_hand.norm_landmarks[MIDDLE_MCP]
         l_mid = left_hand.norm_landmarks[MIDDLE_MCP]
@@ -1129,12 +1205,295 @@ def _build_event(
 
     return TokenEvent(
         token=token,
-        timestamp=time.time(),
+        timestamp=time.time() if timestamp is None else timestamp,
         hand=hand_role,
         confidence=conf,
         position=pos,
         quadrant=quadrant
     )
+
+
+class VisionSession:
+    """
+    Máquina de estados por fotograma del módulo de visión.
+    Encapsula el pipeline completo (buffer multidígito, clasificación bimanual/estática,
+    trayectorias dinámicas, antirrebote, [DELIM_END], [EOF] y cuadrantes) para su uso
+    tanto desde main() como desde pruebas automatizadas de integración.
+    """
+    def __init__(
+        self,
+        debounce_frames: int = 6,
+        delim_end_frames: int = 10,
+        eof_confirm_frames: int = 12,
+        eof_token: str = "[EOF]",
+        exit_on_eof: bool = False,
+        multidigit_timeout_sec: float = 1.0,
+        dynamic_cooldown_sec: float = 0.6,
+        trajectory_len: int = 26,
+        metadata_out: Optional[str] = None,
+        truncate_metadata: bool = False,
+        debounce_sec: Optional[float] = None,
+        delim_end_sec: Optional[float] = None,
+        eof_confirm_sec: Optional[float] = None,
+        token_emitter: Optional[TokenStreamEmitter] = None,
+    ):
+        self.debounce_frames = max(1, debounce_frames)
+        self.eof_confirm_frames = max(self.debounce_frames, eof_confirm_frames)
+        self.eof_token = eof_token
+        self.exit_on_eof = exit_on_eof
+        self.debounce_sec = debounce_sec
+        self.eof_confirm_sec = eof_confirm_sec
+
+        self.quad_manager = QuadrantManager(debounce_frames=self.debounce_frames, require_pointing=True)
+        self.classifier = GestureClassifier(
+            trajectory_len=trajectory_len,
+            delim_end_frames=delim_end_frames,
+            dynamic_cooldown_sec=dynamic_cooldown_sec,
+            eof_token=eof_token,
+            delim_end_sec=delim_end_sec
+        )
+        self.multidigit_buffer = MultidigitBuffer(timeout_sec=multidigit_timeout_sec)
+        self.token_emitter = (
+            token_emitter
+            if token_emitter is not None
+            else TokenStreamEmitter(metadata_out=metadata_out, truncate_metadata=truncate_metadata)
+        )
+
+        self.candidate_gesture: str = "[REST_STATE]"
+        self.candidate_since: Optional[float] = None
+        self.gesture_counter: int = 0
+        self.active_stable_gesture: str = "[REST_STATE]"
+        self.last_emitted_token: str = ""
+        self.should_exit: bool = False
+
+    def flush_buffered_number(self, now: Optional[float] = None) -> Optional[str]:
+        flushed_num = self.multidigit_buffer.flush()
+        if flushed_num:
+            ts = time.time() if now is None else now
+            ev = TokenEvent(
+                token=flushed_num,
+                timestamp=ts,
+                hand=self.multidigit_buffer.last_hand,
+                confidence=self.multidigit_buffer.last_confidence,
+                position=self.multidigit_buffer.last_position
+            )
+            self.token_emitter.emit_token(flushed_num, event=ev)
+            return flushed_num
+        return None
+
+    def reset_instruction(self):
+        """Limpia la instrucción actual, el buffer numérico y la selección de cuadrante."""
+        self.token_emitter.current_instruction_tokens.clear()
+        self.multidigit_buffer.digits.clear()
+        self.multidigit_buffer.in_rest_window = False
+        self.quad_manager.reset()
+        self.classifier.clear_trajectory()
+
+    def close(self):
+        self.token_emitter.close()
+
+    def step(
+        self,
+        detected_hands: List[DetectedHand],
+        now: Optional[float] = None
+    ) -> List[str]:
+        """Procesa un fotograma de manos detectadas y retorna los tokens emitidos en este paso."""
+        ts = time.time() if now is None else now
+        emitted_tokens: List[str] = []
+
+        left_hand: Optional[DetectedHand] = None
+        right_hand: Optional[DetectedHand] = None
+        for hand in detected_hands:
+            if hand.label == "Left" and left_hand is None:
+                left_hand = hand
+            elif hand.label == "Right" and right_hand is None:
+                right_hand = hand
+
+        # -------------------------------------------------------------
+        # 1. EVALUAR BUFFER MULTIDÍGITOS POR TIMEOUT (V03)
+        # -------------------------------------------------------------
+        flushed_num = self.multidigit_buffer.check_timeout(now=ts)
+        if flushed_num:
+            ev = TokenEvent(
+                token=flushed_num,
+                timestamp=ts,
+                hand=self.multidigit_buffer.last_hand,
+                confidence=self.multidigit_buffer.last_confidence,
+                position=self.multidigit_buffer.last_position
+            )
+            self.token_emitter.emit_token(flushed_num, event=ev)
+            emitted_tokens.append(flushed_num)
+
+        # -------------------------------------------------------------
+        # 2. CLASIFICAR POSTURA BIMANUAL / ESTÁTICA / CINEMÁTICA (V02)
+        # -------------------------------------------------------------
+        detected_gesture, detected_num = self.classifier.classify_static_and_kinematic(
+            right_hand, left_hand, now=ts
+        )
+        suppress_quad = self.classifier.is_bimanual_active
+
+        # -------------------------------------------------------------
+        # 3. EVALUAR GESTOS DINÁMICOS DE TRAYECTORIA SOLO SI APLICA (V01/V03)
+        # -------------------------------------------------------------
+        allow_trajectory = (
+            not self.classifier.is_bimanual_active
+            and not self.multidigit_buffer.is_active()
+            and detected_gesture not in ("[REST_STATE]", "[DELIM_END]", self.eof_token)
+            and detected_num is None
+        )
+        dyn_token = self.classifier.update_trajectory_gestures(
+            right_hand, allow_trajectory=allow_trajectory, now=ts
+        )
+
+        if dyn_token or detected_gesture == "[SIDE_SWIPE]":
+            event_token = dyn_token if dyn_token else "[SIDE_SWIPE]"
+            self.classifier.clear_trajectory()
+            flushed = self.flush_buffered_number(now=ts)
+            if flushed:
+                emitted_tokens.append(flushed)
+            ev = _build_event(event_token, right_hand, left_hand, "Right", timestamp=ts)
+            self.token_emitter.emit_token(event_token, event=ev)
+            emitted_tokens.append(event_token)
+            self.candidate_gesture = event_token
+            self.candidate_since = ts
+            self.gesture_counter = self.debounce_frames
+            self.active_stable_gesture = event_token
+            self.last_emitted_token = event_token
+            suppress_quad = False
+        elif detected_gesture == "[DELIM_END]":
+            # [DELIM_END] ya fue estabilizado por delim_end_frames (V03):
+            # no debe pasar por un segundo debounce_frames.
+            self.classifier.clear_trajectory()
+            self.candidate_gesture = "[DELIM_END]"
+            self.candidate_since = ts
+            self.gesture_counter = self.debounce_frames
+            self.active_stable_gesture = "[DELIM_END]"
+            if self.token_emitter.has_pending_instruction() or self.multidigit_buffer.is_active():
+                flushed = self.flush_buffered_number(now=ts)
+                if flushed:
+                    emitted_tokens.append(flushed)
+                ev = _build_event("[DELIM_END]", right_hand, left_hand, "None", timestamp=ts)
+                self.token_emitter.emit_token("[DELIM_END]", event=ev)
+                emitted_tokens.append("[DELIM_END]")
+                self.last_emitted_token = "[DELIM_END]"
+                self.quad_manager.reset()
+        else:
+            # Si el usuario está trazando activamente con el índice (o recién terminó
+            # un gesto de trayectoria dentro de su cooldown), no confirmar [INDEX_EXTENDED].
+            in_trajectory_cooldown = (
+                self.active_stable_gesture in ("[ZIG_ZAG_MOTION]", "[LOOP_CIRCULAR]")
+                and (ts - self.classifier.last_dynamic_time) < self.classifier.dynamic_cooldown_sec
+            )
+            if detected_gesture == "[INDEX_EXTENDED]" and (
+                self.classifier.is_tracing_motion() or in_trajectory_cooldown
+            ):
+                self.candidate_gesture = "[REST_STATE]"
+                self.candidate_since = None
+                self.gesture_counter = 0
+            else:
+                if detected_gesture == self.candidate_gesture:
+                    self.gesture_counter += 1
+                    if self.candidate_since is None:
+                        self.candidate_since = ts
+                else:
+                    self.candidate_gesture = detected_gesture
+                    self.candidate_since = ts
+                    self.gesture_counter = 1
+
+                is_eof_candidate = self.candidate_gesture == self.eof_token
+                required_frames = (
+                    self.eof_confirm_frames if is_eof_candidate else self.debounce_frames
+                )
+                required_sec = (
+                    self.eof_confirm_sec if is_eof_candidate else self.debounce_sec
+                )
+                time_ready = (
+                    required_sec is None
+                    or (self.candidate_since is not None and (ts - self.candidate_since) >= required_sec)
+                )
+
+                if self.gesture_counter >= required_frames and time_ready:
+                    if self.candidate_gesture != self.active_stable_gesture:
+                        self.active_stable_gesture = self.candidate_gesture
+
+                        if self.active_stable_gesture == "[REST_STATE]":
+                            self.classifier.clear_trajectory()
+                            self.multidigit_buffer.enter_rest(now=ts)
+                            self.last_emitted_token = ""
+                        elif self.active_stable_gesture == self.eof_token:
+                            self.classifier.clear_trajectory()
+                            flushed = self.flush_buffered_number(now=ts)
+                            if flushed:
+                                emitted_tokens.append(flushed)
+                            ev = _build_event(self.eof_token, right_hand, left_hand, "Both", timestamp=ts)
+                            self.token_emitter.emit_token(self.eof_token, event=ev)
+                            emitted_tokens.append(self.eof_token)
+                            self.last_emitted_token = self.eof_token
+                            self.quad_manager.reset()
+                            if self.exit_on_eof:
+                                self.should_exit = True
+                        elif detected_num is not None:
+                            self.classifier.clear_trajectory()
+                            hand_role = "Both" if self.classifier.is_bimanual_active else "Right"
+                            ref_hand = right_hand if right_hand is not None else left_hand
+                            pos = (
+                                (float(ref_hand.norm_landmarks[INDEX_TIP, 0]),
+                                 float(ref_hand.norm_landmarks[INDEX_TIP, 1]))
+                                if ref_hand is not None else None
+                            )
+                            conf = ref_hand.confidence if ref_hand is not None else 1.0
+                            self.multidigit_buffer.push_digit(
+                                detected_num,
+                                hand=hand_role,
+                                confidence=conf,
+                                position=pos,
+                                now=ts
+                            )
+                            self.last_emitted_token = f"[NUM_{detected_num}]"
+                        else:
+                            self.classifier.clear_trajectory()
+                            flushed = self.flush_buffered_number(now=ts)
+                            if flushed:
+                                emitted_tokens.append(flushed)
+                            if self.active_stable_gesture == "[CROSS_ARMS]":
+                                self.classifier.in_comment = True
+                            elif self.active_stable_gesture == "[UNCROSS]":
+                                self.classifier.in_comment = False
+
+                            if self.active_stable_gesture != self.last_emitted_token:
+                                hand_role = "Both" if self.classifier.is_bimanual_active else "Right"
+                                ev = _build_event(
+                                    self.active_stable_gesture,
+                                    right_hand,
+                                    left_hand,
+                                    hand_role,
+                                    timestamp=ts
+                                )
+                                self.token_emitter.emit_token(self.active_stable_gesture, event=ev)
+                                emitted_tokens.append(self.active_stable_gesture)
+                                self.last_emitted_token = self.active_stable_gesture
+
+        # -------------------------------------------------------------
+        # 4. ACTUALIZAR CUADRANTE ESPACIAL (Mano Izquierda, suprimible por V02)
+        # -------------------------------------------------------------
+        if not self.should_exit:
+            new_quad_token = self.quad_manager.update(left_hand, suppress=suppress_quad)
+            if new_quad_token:
+                flushed = self.flush_buffered_number(now=ts)
+                if flushed:
+                    emitted_tokens.append(flushed)
+                ev = _build_event(
+                    new_quad_token,
+                    right_hand,
+                    left_hand,
+                    "Left",
+                    quadrant=self.quad_manager.active_grid_pos,
+                    timestamp=ts
+                )
+                self.token_emitter.emit_token(new_quad_token, event=ev)
+                emitted_tokens.append(new_quad_token)
+
+        return emitted_tokens
 
 
 def main():
@@ -1148,16 +1507,34 @@ def main():
     parser.add_argument("--headless", action="store_true", default=False, help="Ejecutar sin ventana OpenCV")
     parser.add_argument("--debounce", type=int, default=6, help="Fotogramas mínimos de antirrebote (default: 6)")
     parser.add_argument(
+        "--debounce-sec",
+        type=float,
+        default=None,
+        help="Tiempo mínimo opcional en segundos de antirrebote para estabilizar entre FPS variables (V08)"
+    )
+    parser.add_argument(
         "--delim-end-frames",
         type=int,
         default=10,
         help="Fotogramas con manos bajas/ausentes para confirmar [DELIM_END] (default: 10)"
     )
     parser.add_argument(
+        "--delim-end-sec",
+        type=float,
+        default=None,
+        help="Tiempo mínimo opcional en segundos con manos bajas/ausentes para [DELIM_END] (V08)"
+    )
+    parser.add_argument(
         "--eof-confirm-frames",
         type=int,
         default=12,
         help="Fotogramas sosteniendo doble puño para confirmar fin de programa (default: 12)"
+    )
+    parser.add_argument(
+        "--eof-confirm-sec",
+        type=float,
+        default=None,
+        help="Tiempo mínimo opcional en segundos sosteniendo doble puño para [EOF] (V08)"
     )
     parser.add_argument(
         "--eof-token",
@@ -1178,6 +1555,12 @@ def main():
         default=None,
         help="Ruta opcional para guardar metadatos JSONL (V04) sin afectar stdout"
     )
+    parser.add_argument(
+        "--metadata-truncate",
+        action="store_true",
+        default=False,
+        help="Sobrescribir --metadata-out al iniciar la sesión para evitar mezclar ejecuciones previas"
+    )
     args = parser.parse_args()
 
     video_source = args.video if args.video is not None else args.camera
@@ -1193,41 +1576,25 @@ def main():
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
 
     tracker = HandTracker(max_hands=2, min_detection_conf=0.55, min_track_conf=0.55)
-    quad_manager = QuadrantManager(debounce_frames=args.debounce, require_pointing=True)
-    classifier = GestureClassifier(
-        trajectory_len=26,
+    session = VisionSession(
+        debounce_frames=args.debounce,
         delim_end_frames=args.delim_end_frames,
-        dynamic_cooldown_sec=0.6,
-        eof_token=args.eof_token
+        eof_confirm_frames=args.eof_confirm_frames,
+        eof_token=args.eof_token,
+        exit_on_eof=args.exit_on_eof,
+        metadata_out=args.metadata_out,
+        truncate_metadata=args.metadata_truncate,
+        debounce_sec=args.debounce_sec,
+        delim_end_sec=args.delim_end_sec,
+        eof_confirm_sec=args.eof_confirm_sec,
     )
-    multidigit_buffer = MultidigitBuffer(timeout_sec=1.0)
-    token_emitter = TokenStreamEmitter(metadata_out=args.metadata_out)
     visualizer = ModernVisualizer()
-
-    debounce_frames = max(1, args.debounce)
-    eof_confirm_frames = max(debounce_frames, args.eof_confirm_frames)
-    candidate_gesture = "[REST_STATE]"
-    gesture_counter = 0
-    active_stable_gesture = "[REST_STATE]"
-    last_emitted_token = ""
     is_mirrored = args.mirror
 
     window_name = "VAGO - Modulo de Vision en Tiempo Real"
     if not args.headless:
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(window_name, args.width, args.height)
-
-    def flush_buffered_number():
-        flushed_num = multidigit_buffer.flush()
-        if flushed_num:
-            ev = TokenEvent(
-                token=flushed_num,
-                timestamp=time.time(),
-                hand=multidigit_buffer.last_hand,
-                confidence=multidigit_buffer.last_confidence,
-                position=multidigit_buffer.last_position
-            )
-            token_emitter.emit_token(flushed_num, event=ev)
 
     try:
         while cap.isOpened():
@@ -1243,148 +1610,33 @@ def main():
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             detected_hands = tracker.process(rgb_frame, is_mirrored=is_mirrored)
 
-            # Separar mano izquierda (Navegación) y derecha (Acciones) respetando lateralidad (V05)
-            left_hand: Optional[DetectedHand] = None
-            right_hand: Optional[DetectedHand] = None
-
-            for hand in detected_hands:
-                if hand.label == "Left" and left_hand is None:
-                    left_hand = hand
-                elif hand.label == "Right" and right_hand is None:
-                    right_hand = hand
-
-            # -------------------------------------------------------------
-            # 1. EVALUAR BUFFER MULTIDÍGITOS POR TIMEOUT (V03)
-            # -------------------------------------------------------------
-            flushed_num = multidigit_buffer.check_timeout()
-            if flushed_num:
-                ev = TokenEvent(
-                    token=flushed_num,
-                    timestamp=time.time(),
-                    hand=multidigit_buffer.last_hand,
-                    confidence=multidigit_buffer.last_confidence,
-                    position=multidigit_buffer.last_position
-                )
-                token_emitter.emit_token(flushed_num, event=ev)
-
-            # -------------------------------------------------------------
-            # 2. EVALUAR GESTOS DINÁMICOS DE TRAYECTORIA (V01)
-            # -------------------------------------------------------------
-            dyn_token = classifier.update_trajectory_gestures(right_hand)
-            if dyn_token:
-                flush_buffered_number()
-                ev = _build_event(dyn_token, right_hand, left_hand, "Right")
-                token_emitter.emit_token(dyn_token, event=ev)
-                candidate_gesture = dyn_token
-                gesture_counter = debounce_frames
-                active_stable_gesture = dyn_token
-                suppress_quad = False
-            else:
-                # ---------------------------------------------------------
-                # 3. EVALUAR GESTOS BIMANUALES Y ESTÁTICOS/CINEMÁTICOS (V02)
-                # ---------------------------------------------------------
-                detected_gesture, detected_num = classifier.classify_static_and_kinematic(
-                    right_hand, left_hand
-                )
-                suppress_quad = classifier.is_bimanual_active
-
-                if detected_gesture == candidate_gesture:
-                    gesture_counter += 1
-                else:
-                    candidate_gesture = detected_gesture
-                    gesture_counter = 1
-
-                required_frames = (
-                    eof_confirm_frames if candidate_gesture == args.eof_token else debounce_frames
-                )
-
-                if gesture_counter >= required_frames:
-                    if candidate_gesture != active_stable_gesture:
-                        active_stable_gesture = candidate_gesture
-
-                        if active_stable_gesture == "[REST_STATE]":
-                            multidigit_buffer.enter_rest()
-                            last_emitted_token = ""
-                        elif active_stable_gesture == "[DELIM_END]":
-                            # Emitir [DELIM_END] solo si había una instrucción o dígito activo (V03)
-                            if token_emitter.has_pending_instruction() or multidigit_buffer.is_active():
-                                flush_buffered_number()
-                                ev = _build_event("[DELIM_END]", right_hand, left_hand, "None")
-                                token_emitter.emit_token("[DELIM_END]", event=ev)
-                                last_emitted_token = "[DELIM_END]"
-                                quad_manager.reset()
-                        elif active_stable_gesture == args.eof_token:
-                            flush_buffered_number()
-                            ev = _build_event(args.eof_token, right_hand, left_hand, "Both")
-                            token_emitter.emit_token(args.eof_token, event=ev)
-                            last_emitted_token = args.eof_token
-                            quad_manager.reset()
-                            if args.exit_on_eof:
-                                break
-                        elif detected_num is not None:
-                            hand_role = "Both" if classifier.is_bimanual_active else "Right"
-                            ref_hand = right_hand if right_hand is not None else left_hand
-                            pos = (
-                                (float(ref_hand.norm_landmarks[INDEX_TIP, 0]),
-                                 float(ref_hand.norm_landmarks[INDEX_TIP, 1]))
-                                if ref_hand is not None else None
-                            )
-                            conf = ref_hand.confidence if ref_hand is not None else 1.0
-                            multidigit_buffer.push_digit(
-                                detected_num,
-                                hand=hand_role,
-                                confidence=conf,
-                                position=pos
-                            )
-                            last_emitted_token = f"[NUM_{detected_num}]"
-                        else:
-                            flush_buffered_number()
-                            if active_stable_gesture == "[CROSS_ARMS]":
-                                classifier.in_comment = True
-                            elif active_stable_gesture == "[UNCROSS]":
-                                classifier.in_comment = False
-
-                            if active_stable_gesture != last_emitted_token:
-                                hand_role = "Both" if classifier.is_bimanual_active else "Right"
-                                ev = _build_event(active_stable_gesture, right_hand, left_hand, hand_role)
-                                token_emitter.emit_token(active_stable_gesture, event=ev)
-                                last_emitted_token = active_stable_gesture
-
-            # -------------------------------------------------------------
-            # 4. ACTUALIZAR CUADRANTE ESPACIAL (Mano Izquierda, suprimible por V02)
-            # -------------------------------------------------------------
-            new_quad_token = quad_manager.update(left_hand, suppress=suppress_quad)
-            if new_quad_token:
-                flush_buffered_number()
-                ev = _build_event(
-                    new_quad_token,
-                    right_hand,
-                    left_hand,
-                    "Left",
-                    quadrant=quad_manager.active_grid_pos
-                )
-                token_emitter.emit_token(new_quad_token, event=ev)
+            session.step(detected_hands)
+            if session.should_exit:
+                break
 
             # -------------------------------------------------------------
             # 5. RENDERIZADO VISUAL EN LA VENTANA DE OPENCV
             # -------------------------------------------------------------
             if not args.headless:
                 fps = visualizer.update_fps()
-                confirming_eof = (candidate_gesture == args.eof_token and active_stable_gesture != args.eof_token)
-                denom = float(eof_confirm_frames if confirming_eof else debounce_frames)
-                progress = min(1.0, gesture_counter / denom)
+                confirming_eof = (
+                    session.candidate_gesture == args.eof_token
+                    and session.active_stable_gesture != args.eof_token
+                )
+                denom = float(session.eof_confirm_frames if confirming_eof else session.debounce_frames)
+                progress = min(1.0, session.gesture_counter / denom)
 
-                visualizer.draw_quadrants(frame, quad_manager, quad_manager.active_grid_pos)
-                visualizer.draw_motion_trail(frame, classifier.trajectory)
+                visualizer.draw_quadrants(frame, session.quad_manager, session.quad_manager.active_grid_pos)
+                visualizer.draw_motion_trail(frame, session.classifier.trajectory)
                 visualizer.draw_hand_skeleton(frame, detected_hands)
                 visualizer.draw_hud(
                     frame=frame,
-                    instruction_str=token_emitter.get_current_instruction_str(),
-                    active_gesture=active_stable_gesture,
+                    instruction_str=session.token_emitter.get_current_instruction_str(),
+                    active_gesture=session.active_stable_gesture,
                     debounce_progress=progress,
-                    buffer_preview=multidigit_buffer.get_preview(),
+                    buffer_preview=session.multidigit_buffer.get_preview(),
                     fps=fps,
-                    in_comment=classifier.in_comment,
+                    in_comment=session.classifier.in_comment,
                     confirming_eof=confirming_eof
                 )
 
@@ -1394,9 +1646,7 @@ def main():
                 if key == ord('q') or key == 27:
                     break
                 elif key == ord('c') or key == ord('C'):
-                    token_emitter.current_instruction_tokens.clear()
-                    multidigit_buffer.digits.clear()
-                    quad_manager.reset()
+                    session.reset_instruction()
                 elif key == ord('m') or key == ord('M'):
                     is_mirrored = not is_mirrored
 
@@ -1405,7 +1655,7 @@ def main():
     finally:
         cap.release()
         tracker.close()
-        token_emitter.close()
+        session.close()
         if not args.headless:
             cv2.destroyAllWindows()
 

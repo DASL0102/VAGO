@@ -33,6 +33,7 @@ from detector.src.vision_detector import (
     GestureClassifier,
     TokenStreamEmitter,
     TokenEvent,
+    VisionSession,
     DetectedHand,
     WRIST, THUMB_TIP, THUMB_MCP, INDEX_TIP, INDEX_MCP, INDEX_PIP, INDEX_DIP,
     MIDDLE_TIP, MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP,
@@ -124,6 +125,12 @@ def _make_pointing_left_hand(target_x: float, target_y: float) -> DetectedHand:
     """Crea una mano izquierda apuntando con el índice en la posición (target_x, target_y)."""
     wrist = (target_x + 0.05, target_y + 0.34, 0.0)
     return create_synthetic_hand("Left", wrist=wrist, fingers_extended=(False, True, False, False, False))
+
+
+def _make_pointing_right_hand(target_x: float, target_y: float) -> DetectedHand:
+    """Crea una mano derecha apuntando con el índice en la posición (target_x, target_y)."""
+    wrist = (target_x + 0.05, target_y + 0.34, 0.0)
+    return create_synthetic_hand("Right", wrist=wrist, fingers_extended=(False, True, False, False, False))
 
 
 def test_quadrant_segmentation():
@@ -299,6 +306,19 @@ def test_bimanual_and_eof_gestures():
     gesture_final, _ = clf_final.classify_static_and_kinematic(r_fist, l_fist)
     assert gesture_final == "[REST_STATE_FINAL]"
 
+    # Bug 3 (L07/V03): 1 puño arriba + 1 puño abajo (y >= 0.85) NO debe emitir [EOF]
+    l_fist_low = create_synthetic_hand("Left", wrist=(0.35, 1.02, 0.0), fingers_extended=(False, False, False, False, False))
+    l_fist_low.norm_landmarks[:, 1] = 0.92
+    gesture_one_low, _ = clf.classify_static_and_kinematic(r_fist, l_fist_low)
+    assert gesture_one_low == "[REST_STATE]", f"Expected [REST_STATE] with 1 fist low, got {gesture_one_low}"
+    assert clf.is_bimanual_active is False
+
+    r_fist_low = create_synthetic_hand("Right", wrist=(0.65, 1.02, 0.0), fingers_extended=(False, False, False, False, False))
+    r_fist_low.norm_landmarks[:, 1] = 0.92
+    gesture_right_low, _ = clf.classify_static_and_kinematic(r_fist_low, l_fist)
+    assert gesture_right_low == "[REST_STATE]", f"Expected [REST_STATE] with right fist low, got {gesture_right_low}"
+    assert clf.is_bimanual_active is False
+
     # 2. V07: [ARMS_CROSSED_IF] — Índices cruzados en X
     r_idx = create_synthetic_hand("Right", wrist=(0.56, 0.70, 0.0), fingers_extended=(False, True, False, False, False))
     l_idx = create_synthetic_hand("Left", wrist=(0.44, 0.70, 0.0), fingers_extended=(False, True, False, False, False))
@@ -346,43 +366,56 @@ def test_bimanual_and_eof_gestures():
 
 
 def test_trajectory_gestures():
-    """Prueba gestos dinámicos de trayectoria: [ZIG_ZAG_MOTION], [LOOP_CIRCULAR] y cooldown V01."""
+    """Prueba gestos dinámicos de trayectoria: [ZIG_ZAG_MOTION], [LOOP_CIRCULAR], filtro de postura y cooldown V01."""
     clf = GestureClassifier(trajectory_len=30, dynamic_cooldown_sec=0.5)
-    h = create_synthetic_hand("Right")
 
-    # 1. Simulación de Zig-Zag (oscilación en X)
+    # 1. Simulación de Zig-Zag (oscilación en X) con postura válida de índice extendido
     t = np.linspace(0, 1, 28)
     xs = 0.5 + 0.15 * np.sin(2 * np.pi * 2.0 * t)
-    ys = np.linspace(0.4, 0.6, 28)
+    ys = np.linspace(0.30, 0.45, 28)
 
     fired_token = None
-    for x, y in zip(xs, ys):
-        h.norm_landmarks[INDEX_TIP] = [x, y, 0.0]
-        tok = clf.update_trajectory_gestures(h)
+    for idx, (x, y) in enumerate(zip(xs, ys)):
+        h = _make_pointing_right_hand(float(x), float(y))
+        tok = clf.update_trajectory_gestures(h, now=10.0 + idx * 0.03)
         if tok:
             fired_token = tok
 
     assert fired_token == "[ZIG_ZAG_MOTION]"
 
     # V01: Durante el cooldown inmediato no debe volver a dispararse
-    h.norm_landmarks[INDEX_TIP] = [0.6, 0.5, 0.0]
-    assert clf.update_trajectory_gestures(h) is None
+    h_cd = _make_pointing_right_hand(0.6, 0.35)
+    assert clf.update_trajectory_gestures(h_cd, now=10.9) is None
 
     # 2. Simulación de Loop Circular (círculo 360 grados) tras pasar el cooldown
     clf.last_dynamic_time = 0.0
-    clf.trajectory.clear()
+    clf.clear_trajectory()
     theta = np.linspace(0, 2 * np.pi, 26)
     circ_x = 0.5 + 0.08 * np.cos(theta)
-    circ_y = 0.5 + 0.08 * np.sin(theta)
+    circ_y = 0.35 + 0.08 * np.sin(theta)
 
     fired_circle = None
-    for x, y in zip(circ_x, circ_y):
-        h.norm_landmarks[INDEX_TIP] = [x, y, 0.0]
-        tok = clf.update_trajectory_gestures(h)
+    for idx, (x, y) in enumerate(zip(circ_x, circ_y)):
+        h = _make_pointing_right_hand(float(x), float(y))
+        tok = clf.update_trajectory_gestures(h, now=20.0 + idx * 0.03)
         if tok:
             fired_circle = tok
 
     assert fired_circle == "[LOOP_CIRCULAR]"
+
+    # 3. Bug 2: Posturas de puño o conteo multifinger NO deben acumular trayectoria ni disparar [LOOP_CIRCULAR]
+    clf.last_dynamic_time = 0.0
+    clf.clear_trajectory()
+    for idx, (x, y) in enumerate(zip(circ_x, circ_y)):
+        h_fist = create_synthetic_hand("Right", wrist=(float(x), float(y) + 0.12, 0.0), fingers_extended=(False, False, False, False, False))
+        h_fist.norm_landmarks[INDEX_TIP] = [float(x), float(y), 0.0]
+        assert clf.update_trajectory_gestures(h_fist, now=30.0 + idx * 0.03) is None
+    assert len(clf.trajectory) == 0
+
+    for idx, (x, y) in enumerate(zip(circ_x, circ_y)):
+        h_four = create_synthetic_hand("Right", wrist=(float(x), float(y) + 0.34, 0.0), fingers_extended=(False, True, True, True, True))
+        assert clf.update_trajectory_gestures(h_four, now=40.0 + idx * 0.03) is None
+    assert len(clf.trajectory) == 0
 
 
 def test_delim_end():
@@ -453,6 +486,182 @@ def test_token_stream_and_metadata():
         assert lines[0]["position"] == [0.18, 0.24]
         assert lines[0]["quadrant"] == [0, 0]
         assert lines[-1]["token"] == "[EOF]"
+
+        # Verificar truncate_metadata=True evita mezcla entre sesiones (Sección 4.2)
+        stream_clean = TokenStreamEmitter(metadata_out=meta_path, truncate_metadata=True)
+        stream_clean.emit_token("[EOF]")
+        stream_clean.close()
+
+        with open(meta_path, "r", encoding="utf-8") as fp:
+            lines_clean = [json.loads(line) for line in fp.read().splitlines() if line.strip()]
+        assert len(lines_clean) == 1
+        assert lines_clean[0]["token"] == "[EOF]"
+    finally:
+        if os.path.exists(meta_path):
+            os.remove(meta_path)
+
+
+def test_vision_session_multidigit_delim_eof_regression():
+    """
+    Regresión completa (Bugs 1, 2 y 3) sobre VisionSession:
+    Simula 4 dedos -> puño breve (con arco circular en INDEX_TIP) -> 5 dedos
+    -> bajar manos -> 1 puño arriba + 1 abajo (NO EOF) -> doble puño arriba.
+    Salida esperada EXACTA: [NUM_45] [DELIM_END] [EOF].
+    """
+    session = VisionSession(
+        debounce_frames=6,
+        delim_end_frames=10,
+        eof_confirm_frames=12,
+        exit_on_eof=True,
+        multidigit_timeout_sec=1.0,
+    )
+    t = 100.0
+    dt = 1.0 / 30.0
+    emitted: list[str] = []
+
+    # 1. 4 dedos sostenidos (8 fotogramas)
+    h_four = create_synthetic_hand("Right", wrist=(0.55, 0.65, 0.0), fingers_extended=(False, True, True, True, True))
+    for _ in range(8):
+        emitted.extend(session.step([h_four], now=t))
+        t += dt
+
+    # 2. Puño breve (12 fotogramas, < 1.0s) con trayectoria circular simulando apertura/cierre
+    theta = np.linspace(0, 2 * np.pi, 18)
+    for idx in range(12):
+        cx = 0.50 + 0.08 * float(np.cos(theta[idx]))
+        cy = 0.45 + 0.08 * float(np.sin(theta[idx]))
+        h_fist = create_synthetic_hand("Right", wrist=(0.55, 0.65, 0.0), fingers_extended=(False, False, False, False, False))
+        h_fist.norm_landmarks[INDEX_TIP] = [cx, cy, 0.0]
+        emitted.extend(session.step([h_fist], now=t))
+        t += dt
+
+    # 3. 5 dedos sostenidos (8 fotogramas)
+    h_five = create_synthetic_hand("Right", wrist=(0.55, 0.65, 0.0), fingers_extended=(True, True, True, True, True), palm_normal=(0, 0, -0.9))
+    for _ in range(8):
+        emitted.extend(session.step([h_five], now=t))
+        t += dt
+
+    # 4. Bajar manos (12 fotogramas -> dispara [DELIM_END] aunque debounce=6)
+    h_low = create_synthetic_hand("Right", wrist=(0.55, 0.95, 0.0), fingers_extended=(False, False, False, False, False))
+    h_low.norm_landmarks[:, 1] = 0.92
+    for _ in range(12):
+        emitted.extend(session.step([h_low], now=t))
+        t += dt
+
+    assert emitted == ["[NUM_45]", "[DELIM_END]"], f"Salida inesperada tras bajar manos: {emitted}"
+    assert session.should_exit is False
+
+    # 5. Bug 3: 1 puño arriba + 1 puño abajo durante 15 fotogramas NO debe disparar [EOF]
+    r_fist_up = create_synthetic_hand("Right", wrist=(0.65, 0.65, 0.0), fingers_extended=(False, False, False, False, False))
+    l_fist_low = create_synthetic_hand("Left", wrist=(0.35, 0.95, 0.0), fingers_extended=(False, False, False, False, False))
+    l_fist_low.norm_landmarks[:, 1] = 0.92
+    for _ in range(15):
+        emitted.extend(session.step([r_fist_up, l_fist_low], now=t))
+        t += dt
+    assert emitted == ["[NUM_45]", "[DELIM_END]"], f"Falso [EOF] con una mano abajo: {emitted}"
+    assert session.should_exit is False
+
+    # 6. Doble puño elevado (14 fotogramas -> confirma [EOF])
+    l_fist_up = create_synthetic_hand("Left", wrist=(0.35, 0.65, 0.0), fingers_extended=(False, False, False, False, False))
+    for _ in range(14):
+        emitted.extend(session.step([r_fist_up, l_fist_up], now=t))
+        t += dt
+        if session.should_exit:
+            break
+
+    assert emitted == ["[NUM_45]", "[DELIM_END]", "[EOF]"], f"Salida final inesperada: {emitted}"
+    assert session.should_exit is True
+    session.close()
+
+
+def test_vision_session_example1_and_index_extended_metadata():
+    """
+    Prueba de integración en VisionSession:
+    1. Ejemplo 1 completo: [ID_QUAD_1] [ZIG_ZAG_MOTION] [ID_QUAD_2] [NUM_3] [DELIM_END]
+    2. [INDEX_EXTENDED] estático puebla position y quadrant en metadata JSONL (Sección 4.2)
+    3. Temporizadores opcionales en segundos (V08) funcionan correctamente.
+    """
+    with tempfile.NamedTemporaryFile(mode="w+", suffix=".jsonl", delete=False) as tmp:
+        meta_path = tmp.name
+
+    try:
+        # Escribir basura previa para confirmar que truncate_metadata=True limpia el archivo
+        with open(meta_path, "w", encoding="utf-8") as fp:
+            fp.write('{"token": "[OLD_SESSION]"}\n')
+
+        session = VisionSession(
+            debounce_frames=6,
+            delim_end_frames=10,
+            eof_confirm_frames=12,
+            metadata_out=meta_path,
+            truncate_metadata=True,
+            debounce_sec=0.15,
+            delim_end_sec=0.25,
+            eof_confirm_sec=0.35,
+        )
+        t = 200.0
+        dt = 1.0 / 30.0
+        emitted: list[str] = []
+
+        # [ID_QUAD_1]
+        h_q1 = _make_pointing_left_hand(0.15, 0.20)
+        for _ in range(7):
+            emitted.extend(session.step([h_q1], now=t))
+            t += dt
+
+        # [ZIG_ZAG_MOTION] con índice derecho moviéndose (NO debe emitir [INDEX_EXTENDED] prematuro)
+        zs = np.linspace(0, 1, 24)
+        xs = 0.50 + 0.15 * np.sin(2 * np.pi * 2.0 * zs)
+        ys = np.linspace(0.30, 0.44, 24)
+        for x, y in zip(xs, ys):
+            h_tr = _make_pointing_right_hand(float(x), float(y))
+            emitted.extend(session.step([h_tr], now=t))
+            t += dt
+
+        # [ID_QUAD_2]
+        h_q2 = _make_pointing_left_hand(0.50, 0.20)
+        for _ in range(7):
+            emitted.extend(session.step([h_q2], now=t))
+            t += dt
+
+        # [NUM_3]
+        h_three = create_synthetic_hand("Right", wrist=(0.55, 0.65, 0.0), fingers_extended=(False, True, True, True, False))
+        for _ in range(8):
+            emitted.extend(session.step([h_three], now=t))
+            t += dt
+
+        # Ausencia sostenida (>= 10 frames y >= 0.25s) -> flush [NUM_3] + [DELIM_END]
+        for _ in range(12):
+            emitted.extend(session.step([], now=t))
+            t += dt
+
+        # [INDEX_EXTENDED] estático en cuadrante superior-derecho (0, 2)
+        h_vertex = _make_pointing_right_hand(0.80, 0.25)
+        for _ in range(8):
+            emitted.extend(session.step([h_vertex], now=t))
+            t += dt
+
+        session.close()
+
+        assert emitted == [
+            "[ID_QUAD_1]",
+            "[ZIG_ZAG_MOTION]",
+            "[ID_QUAD_2]",
+            "[NUM_3]",
+            "[DELIM_END]",
+            "[INDEX_EXTENDED]",
+        ], f"Secuencia inesperada: {emitted}"
+
+        with open(meta_path, "r", encoding="utf-8") as fp:
+            records = [json.loads(line) for line in fp.read().splitlines() if line.strip()]
+
+        assert all(rec["token"] != "[OLD_SESSION]" for rec in records)
+        idx_events = [rec for rec in records if rec["token"] == "[INDEX_EXTENDED]"]
+        assert len(idx_events) == 1
+        assert idx_events[0]["hand"] == "Right"
+        assert idx_events[0]["quadrant"] == [0, 2], f"Expected quadrant [0, 2], got {idx_events[0]['quadrant']}"
+        assert abs(idx_events[0]["position"][0] - 0.80) < 0.01
+        assert abs(idx_events[0]["position"][1] - 0.25) < 0.01
     finally:
         if os.path.exists(meta_path):
             os.remove(meta_path)
@@ -494,5 +703,7 @@ if __name__ == "__main__":
     test_trajectory_gestures()
     test_delim_end()
     test_token_stream_and_metadata()
+    test_vision_session_multidigit_delim_eof_regression()
+    test_vision_session_example1_and_index_extended_metadata()
     test_lexer_vocabulary_compatibility()
     print("\n>>> TODAS LAS PRUEBAS UNITARIAS PASARON EXITOSAMENTE! <<<")
